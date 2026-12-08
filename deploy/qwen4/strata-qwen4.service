@@ -1,0 +1,22 @@
+[Unit]
+Description=Qwen4-35B-A3B Strata measured winning profile and private API/UI
+After=network-online.target llama-qwen4.service strata.service
+Wants=network-online.target
+Conflicts=llama-qwen4.service strata.service
+
+[Service]
+Type=exec
+WorkingDirectory=/home/agent/.local/lib/strata/qwen4-service-0.1.77
+ExecStart=/home/agent/.local/lib/strata/qwen4-service-0.1.77/serve.sh
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=60
+KillSignal=SIGTERM
+MemoryMax=44G
+TasksMax=128
+StandardOutput=null
+StandardError=null
+UMask=0077
+
+[Install]
+WantedBy=default.target

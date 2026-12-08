@@ -1,0 +1,14 @@
+[Unit]
+Description=Restore approved Qwen4 GPU limits after VM reset
+After=nvidia-persistenced.service
+Wants=nvidia-persistenced.service
+Before=user@1000.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/strata-qwen4-gpu-recovery
+TimeoutStartSec=300
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

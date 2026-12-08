@@ -1,0 +1,11 @@
+#!/bin/bash
+# Approved Qwen4 GPU limits (2026-12-08): 100 W, 405-1500 MHz, 65 C target. 1200 MHz rollback: strata-qwen4-gpu-recovery.before-120w-1800
+set -euo pipefail
+for ((i=0;i<60;i++)); do
+    if /usr/bin/timeout 3 /usr/bin/nvidia-smi --query-gpu=name --format=csv,noheader >/dev/null 2>&1; then break; fi
+    sleep 1
+done
+/usr/bin/timeout 10 /usr/bin/nvidia-smi -i 0 -pl 100
+/usr/bin/timeout 10 /usr/bin/nvidia-smi -i 0 -lgc 405,1500
+/usr/bin/timeout 10 /usr/bin/nvidia-smi -i 0 -gtt 65
+/usr/bin/timeout 5 /usr/bin/nvidia-smi --query-gpu=power.limit --format=csv,noheader,nounits | /usr/bin/awk 'NF { n++; if ($1 != 100) bad=1 } END { exit(n != 1 || bad) }'
