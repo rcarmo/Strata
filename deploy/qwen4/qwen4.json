@@ -62,7 +62,7 @@
   ],
   "drafting": "dflash2",
   "effort": "high",
-  "parallel": 1,
+  "parallel": 2,
   "vision": false,
   "host": "192.168.1.208",
   "port": 8112,

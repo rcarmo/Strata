@@ -7,8 +7,21 @@
 - Drafter: DFlash2 (RadixArk, Apache-2.0) at `/home/agent/.local/share/strata-qwen4/dflash2/`, confidence 0.5 via `user_args`.
 - Model assets: `/home/agent/.local/share/strata-qwen4/model`. State: `/home/agent/.local/state/strata-qwen4`. Cache: `/home/agent/.cache/strata/qwen4`.
 - Settings: 262144 context, int8 KV with 32768 resident cells, prefill 2048, 2048 MiB reserve, PCIe 0.25, 1 ms spin, six #8778 switches on.
+- Two sessions: `parallel: 2` (engine `--batch 2`, one DFlash2 drafter per slot). `serve.sh` exports `STRATA_YIELDS_MAX=64`, read by the patched `terminal/serve/server.py` (local commit `8d71e4500`), so a long prompt read keeps giving way to a shorter waiting request instead of only twice. The server reads this variable; the config's `env` reaches only the engine.
 
 Against 0.1.75.1 with MTP, median paired decode rose 15.75% and long-prompt reading about 44%. Details: `/workspace/reports/strata/qwen4-077-dflash2-20261208.md`.
+
+Two sessions cost a single session about 12% of decode speed (the slots take 1.54 GiB from the expert cache). In return, a second session's reply starts within about 2.5 s even during a 131K-token read, streams pause for at most about 1.7 s, and the long read takes about 1.2 times as long.
+
+## Return to one request at a time
+
+At an idle boundary, install the queued config and restart; the server patch and `STRATA_YIELDS_MAX` are inert without slots. To restore the unpatched files too, use the `.before-parallel2` copies.
+
+```sh
+install -m 600 ~/.config/strata/qwen4-engine-0.1.77-dflash2.json ~/.config/strata/qwen4.json
+# optional: cp -p $root/serve.sh.before-parallel2 $root/serve.sh; cp -p $root/terminal/serve/server.py.before-parallel2 $root/terminal/serve/server.py
+systemctl --user restart strata-qwen4
+```
 
 ## Roll back to 0.1.75.1 with MTP
 
@@ -23,11 +36,12 @@ systemctl --user start strata-qwen4
 curl --fail http://192.168.1.208:8112/health
 ```
 
-To return to 0.1.77, install `qwen4-engine-0.1.77-dflash2.json` and `strata-qwen4.service.0.1.77` the same way.
+To return to 0.1.77, install `qwen4-engine-0.1.77-dflash2-parallel2.json` (or the queued `qwen4-engine-0.1.77-dflash2.json`) and `strata-qwen4.service.0.1.77` the same way.
 
 ## Permanent settings
 
-- `/home/agent/.config/strata/qwen4.json`: engine, DFlash2 drafter, prefill 2048 and decode switches (snapshot `qwen4-engine-0.1.77-dflash2.json`).
+- `/home/agent/.config/strata/qwen4.json`: engine, DFlash2 drafter, prefill 2048, decode switches and `parallel: 2` (snapshot `qwen4-engine-0.1.77-dflash2-parallel2.json`; queued: `qwen4-engine-0.1.77-dflash2.json`).
+- `serve.sh` (`STRATA_YIELDS_MAX=64`) and `terminal/serve/server.py` (the `STRATA_YIELDS_MAX` patch) in this bundle.
 - `/home/agent/.config/systemd/user/strata-qwen4.service`: enabled, user lingering on, starts this bundle.
 - `/etc/systemd/system/strata-qwen4-gpu-recovery.service` and `/usr/local/libexec/strata-qwen4-gpu-recovery`: enabled, run before the user session at boot and apply 100 W, 405–1500 MHz and 65 °C. This is permanent, not a temporary safeguard.
 - `/etc/modprobe.d/strata-nvidia-gsp.conf`: GSP firmware off.
