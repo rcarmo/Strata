@@ -2055,7 +2055,9 @@ class StrataEngine:
             self.slot_cv.notify_all()
         return freed
 
-    YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
+    # #656: how often one request's prompt read gives way to a shorter waiting one.  STRATA_YIELDS_MAX raises it: with the default
+    # of 2, a client's third short turn during another session's long read waits for the rest of that read.
+    YIELDS_MAX = max(0, int(os.environ.get("STRATA_YIELDS_MAX", "2") or 2))
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
