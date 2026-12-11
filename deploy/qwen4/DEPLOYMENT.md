@@ -13,6 +13,8 @@ Against 0.1.75.1 with MTP, median paired decode rose 15.75% and long-prompt read
 
 Two sessions cost a single session about 12% of decode speed (the slots take 1.54 GiB from the expert cache). In return, a second session's reply starts within about 2.5 s even during a 131K-token read, streams pause for at most about 1.7 s, and the long read takes about 1.2 times as long.
 
+See [the separate wide-suffix trial profile](WIDE-SUFFIX.md) for the experimental 128-row engine. It does not change this deployment.
+
 ## Return to one request at a time
 
 At an idle boundary, install the queued config and restart; the server patch and `STRATA_YIELDS_MAX` are inert without slots. To restore the unpatched files too, use the `.before-parallel2` copies.
