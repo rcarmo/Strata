@@ -2349,7 +2349,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 stamp(l, 2, grp);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-                if (batch_rec_ && g_batch_gdn_groups && te - tb <= (nv8211_batch_wide() ? (int) strata::kernels::kVerifyMaxT : 8)) {
+                int n_conv_grp = 0;
+                if (batch_rec_ && g_batch_gdn_groups) {
+                    for (int t = tb; t < te; ++t) {
+                        if (t == tb || brow_[t] != brow_[t - 1]) ++n_conv_grp;
+                    }
+                }
+                if (n_conv_grp > 0 && (nv8211_batch_wide() ? n_conv_grp <= strata::kernels::kVerifyMaxGroups : te - tb <= 8)) {
                     strata::kernels::GdnConvGroups cg;
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -2451,7 +2457,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 bool gdn_q_done = false;
                 if (batch_rec_ && g_batch_gdn_groups && n_gdn_grp > 0 &&
-                    (nv8211_batch_wide() ? n_gdn_grp <= (int) strata::kernels::kVerifyMaxT : te - tb <= 8)) {   // 0.1.75.1: te - tb <= 8
+                    (nv8211_batch_wide() ? n_gdn_grp <= (int) strata::kernels::kVerifyMaxGroups : te - tb <= 8)) {   // 0.1.75.1: te - tb <= 8
                     strata::kernels::GdnGroups gg;
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -6170,7 +6176,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     while (t < S && rows[t] == rows[first]) ++t;
                     ++n_gdn_grp;
                 }
-                bool grp_commit = g_batch_gdn_groups && n_gdn_grp > 0 && n_gdn_grp <= strata::kernels::kVerifyMaxT;
+                bool grp_commit = g_batch_gdn_groups && n_gdn_grp > 0 && n_gdn_grp <= strata::kernels::kVerifyMaxGroups;
                 if (grp_commit && !nv8211_batch_wide()) {   // REVIEW-NV M3: 0.1.75.1 grouped only one-row runs, at most 8
                     grp_commit = S <= 8;
                     for (int t = 1; grp_commit && t < S; ++t) grp_commit = rows[t] != rows[t - 1];

@@ -150,6 +150,7 @@
 #include "strata/program/draft_kv_plan.hpp"
 #include "strata/program/message_boundary.hpp"
 #include "strata/program/reply_branch.hpp"
+#include "strata/spec/batch_suffix.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_vocab.hpp"
 #include "strata/spec/window_rule.hpp"
@@ -8665,11 +8666,20 @@ int main(int argc, char** argv) {
     bool blk_on = batch_switch_on(std::getenv("STRATA_BATCH_LOOKUP")) && o.batch >= 2 && o.serve && !(batch_mtp && batch_mtp_slots <= 0) && !batch_df2_wanted && stages.empty() &&
                   o.batch_groups <= 1 && !multi_gpu && (int) strata::kernels::kVerifyMaxT >= 1 + kBlkK + 1 && batch_card_ok();
     const int blk_min = [] { const char* e = std::getenv("STRATA_BATCH_LOOKUP_MIN"); return e != nullptr && e[0] != '\0' ? std::max(3, std::atoi(e)) : 12; }();
+    const bool adaptive_batch_suffix = batch_df2_wanted && o.suffix_draft > 0 && stages.empty() &&
+        batch_switch_on(std::getenv("STRATA_BATCH_SUFFIX_ADAPTIVE")) &&
+        !(std::getenv("STRATA_BATCH_SUFFIX") && std::getenv("STRATA_BATCH_SUFFIX")[0] == '0');
+    const bool trace_batch_suffix = adaptive_batch_suffix && batch_switch_on(std::getenv("STRATA_BATCH_SUFFIX_TRACE"));
+    const int adaptive_batch_rows = std::clamp([] {
+        const char* e = std::getenv("STRATA_BATCH_SUFFIX_ROWS");
+        return e && e[0] ? std::atoi(e) : (int) strata::kernels::kVerifyMaxT;
+    }(), (int) strata::kernels::kVerifyNarrowT, (int) strata::kernels::kVerifyMaxT);
     auto batch_max_t = [&]() -> int {
+        if (adaptive_batch_suffix) return adaptive_batch_rows;
         // Wide DFlash2+Suffix batch: allow full kVerifyMaxT rows per batch window (16 or 32) on wide builds!
         const bool wide_df2 = batch_df2_wanted && !piped_mtp && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
                               ([] { const char* e = std::getenv("STRATA_BATCH_WIDE_DF2"); return e != nullptr ? e[0] != '0' : g_nv8211_main; }());
-        if (wide_df2) return std::max(o.spec, (int) strata::kernels::kVerifyMaxT);
+        if (wide_df2) return std::max(o.spec, std::min(64, (int) strata::kernels::kVerifyMaxT));
         if (batch_mtp_wide()) return strata::program::batch_groups::wide_batch_rows(batch_df2_wanted, o.spec, o.batch, (int) strata::kernels::kVerifyMaxT);
         const int rows0 = std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
         // (the batch lookup widens the plain windows for its draft rows, to at most kBlkWindowT)
@@ -8707,6 +8717,11 @@ int main(int argc, char** argv) {
     std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
     if (o.batch != 0) {
         const int cap = strata::kernels::kVerifyMaxT;
+        if (cap > strata::kernels::kBatchMaxSlots && o.batch > strata::kernels::kBatchMaxSlots) {
+            std::fprintf(stderr, "strata generate: %d-row builds support at most %d batch slots\n",
+                         cap, strata::kernels::kBatchMaxSlots);
+            return 1;
+        }
         const char* off = !o.serve ? "it needs --serve" : o.batch < 2 ? "it needs 2 or more slots"
                         : split_same ? "it needs each stage of a layer split on its own GPU" : nullptr;
         if (off != nullptr) {
@@ -14386,7 +14401,7 @@ int main(int argc, char** argv) {
         // prompt-lookup window longer than that (--lookup-max-t) the other)
         const size_t kHistSlots = (size_t) kPenaltyWindowCap *
             (size_t) (o.lookup_max_t > (int) strata::kernels::kVerifyNarrowT ? strata::kernels::kVerifyLongT
-                      : o.batch > strata::kernels::kVerifyNarrowT || batch_mtp_wide() ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT);
+                      : o.batch > strata::kernels::kVerifyNarrowT || batch_mtp_wide() || adaptive_batch_suffix ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT);
         int32_t* d_hist = nullptr;
         std::vector<int32_t> hist_stage(kHistSlots, -1);
         const int hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
@@ -18253,15 +18268,17 @@ int main(int argc, char** argv) {
                                    ([] { const char* e = std::getenv("STRATA_BATCH_SNAP"); return !(e != nullptr && e[0] == '0'); }());
         std::vector<strata::spec::SuffixDrafter> batch_sfx;
         std::vector<uint64_t> batch_sfx_gen(bs.size(), 0);
+        std::vector<strata::spec::BatchSuffixPolicy> batch_sfx_policy(adaptive_batch_suffix ? bs.size() : 0);
         if (batch_sfx_on) {
             batch_sfx.reserve(bs.size());
             for (size_t b = 0; b < bs.size(); ++b) {
-                batch_sfx.emplace_back(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+                batch_sfx.emplace_back(std::max(1, o.suffix_draft), adaptive_batch_suffix ? 128 : 64, (size_t) o.max_context + 4096);
                 if (shadow_codec.encode != nullptr) batch_sfx.back().set_shadow_codec(shadow_codec);
             }
             std::fprintf(stderr, "strata batch: WIDE FUSED SPECULATIVE active (win_cap=%d, suffix=on, df2_skip=%d, snap=%d)\n",
-                         (int) (batch_wide_df2 ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT),
+                         (int) (batch_max_t()),
                          batch_df2_skip_min, (int) batch_snap_on);
+            if (adaptive_batch_suffix) std::fprintf(stderr, "strata batch: adaptive suffix up to %d verifier rows (DFlash2 proposal cap unchanged)\n", batch_max_t());
         }
         auto sync_batch_sfx = [&](int b) -> strata::spec::SuffixDrafter& {
             strata::spec::SuffixDrafter& sx = batch_sfx[(size_t) b];
@@ -18787,18 +18804,24 @@ int main(int argc, char** argv) {
             }
             // (wide DFlash2 + suffix windows: the full kVerifyMaxT; --batch-mtp: two rows a slot, at most kVerifyNarrowT; the plain windows hold up to kVerifyMaxT, and the adaptive form's
             // plain windows the verifiers' width)
-            const int win_cap = batch_df2 ? std::min(batch_df2_win_cap, batch_wide_df2 ? (int) strata::kernels::kVerifyMaxT : batch_max_t())
+            int win_cap = batch_df2 ? std::min(batch_df2_win_cap, batch_max_t())
                               : bm_adapt && bm_draft && !batch_mtp_wide() ? (int) strata::kernels::kVerifyNarrowT
                               : (batch_mtp || blk_on) ? batch_max_t() : (int) strata::kernels::kVerifyMaxT;
             int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
             int df2_extra[64] = {};
             bool used_sfx[64] = {};
+            int suffix_matches[64] = {};
+            int32_t suffix_tokens[strata::kernels::kVerifyMaxT] = {};
+            int suffix_offset[64] = {}, suffix_total = 0;
+            bool suffix_observe[64] = {};
+            const auto graphs_before = adaptive_batch_suffix ? strata::core::Verifier::graphs_made() : 0;
             int nact_all = 0;
             if (batch_df2) {
                 int act_ids[64] = {}, nact = 0;
                 for (size_t b = 0; b < bs.size() && nact < (int) (sizeof act_ids / sizeof act_ids[0]); ++b)
                     if (bs[b].active) act_ids[nact++] = (int) b;
                 nact_all = nact;
+                if (adaptive_batch_suffix && (nact != 1 || in_prompt_read)) win_cap = std::min(win_cap, 32);
                 const int spare = std::max(0, win_cap - nact);
                 for (int k = 0; k < nact && nact > 0; ++k) {
                     const int b = act_ids[k];
@@ -18812,10 +18835,14 @@ int main(int argc, char** argv) {
                     // 1) Try SuffixDrafter (prompt lookup) first - up to full slot share (e.g. 15 drafts EACH for 2 sessions in wide-32!)
                     int sfx_n = 0, sfx_m = 0;
                     int32_t sfx_tok[strata::kernels::kVerifyMaxT] = {};
-                    if (batch_sfx_on && max_sfx >= 2) {
+                    strata::spec::BatchSuffixPolicy* policy = adaptive_batch_suffix && batch_sfx_on ? &batch_sfx_policy[b] : nullptr;
+                    if (policy) policy->begin(q.req_gen, nact, max_sfx >= 7 ? std::min(o.spec - 1, 7) : 3);
+                    const int probe_cap = policy ? policy->limit(max_sfx) : max_sfx;
+                    if (batch_sfx_on && probe_cap >= 2) {
                         auto& sx = sync_batch_sfx(b);
-                        sfx_n = sx.propose(max_sfx, sfx_tok);
+                        sfx_n = sx.propose(probe_cap, sfx_tok);
                         sfx_m = sx.last_match();
+                        if (policy) sfx_n = policy->fit(sfx_n, sfx_m);
                     }
                     // 2) Compute DFlash2 draft budget for comparison
                     const int configured = (o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1;
@@ -18831,9 +18858,17 @@ int main(int argc, char** argv) {
                         df2_want = keep_n;
                     }
                     // Pick Suffix when match >= 3 and it offers more drafts than DFlash2 (or >= 3 drafts when DFlash2 deferred)
-                    if (sfx_m >= 3 && sfx_n >= 2 && (sfx_n > df2_want || (!q.draft_ready && sfx_n >= 3) || (batch_df2_skip_min > 0 && sfx_n >= batch_df2_skip_min))) {
-                        const int snapped = snap_slot_extra(sfx_n, max_sfx);
-                        for (int j = 0; j < snapped; ++j) q.draft[(size_t) j] = sfx_tok[j];
+                    if (policy ? policy->prefer(sfx_n, sfx_m, df2_want) :
+                            (sfx_m >= 3 && sfx_n >= 2 && (sfx_n > df2_want || (!q.draft_ready && sfx_n >= 3) || (batch_df2_skip_min > 0 && sfx_n >= batch_df2_skip_min)))) {
+                        const int snapped = policy ? sfx_n : snap_slot_extra(sfx_n, max_sfx);
+                        if (policy) {
+                            suffix_matches[b] = sfx_m;
+                            suffix_offset[b] = suffix_total;
+                            std::copy_n(sfx_tok, snapped, suffix_tokens + suffix_total);
+                            suffix_total += snapped;
+                        } else {
+                            for (int j = 0; j < snapped; ++j) q.draft[(size_t) j] = sfx_tok[j];
+                        }
                         if (b < 64) { df2_extra[b] = snapped; used_sfx[b] = true; }
                     } else {
                         const int snapped = q.draft_ready ? snap_df2_extra(df2_want, df2_max) : df2_want;
@@ -18873,7 +18908,7 @@ int main(int argc, char** argv) {
             }
             // When all active slots fit in one window, always pack in canonical ascending slot order (0, 1, ...) so CUDA graphs are reused 100%!
             const size_t saved_next_slot = next_slot;
-            const size_t start_slot = (batch_df2 && batch_wide_df2 && nact_all > 0 && nact_all <= win_cap) ? 0 : next_slot;
+            const size_t start_slot = (batch_df2 && (batch_wide_df2 || adaptive_batch_suffix) && nact_all > 0 && nact_all <= win_cap) ? 0 : next_slot;
             // batch lookup: the rows the active slots leave free go, kBlkK at a time and in turn, to the slots with a long match (a fixed
             // kBlkK a slot, so a window's layout is one of few: the captured graphs are reused)
             int blk_extra[64] = {};
@@ -18931,7 +18966,8 @@ int main(int argc, char** argv) {
                 ++S;
                 for (int j = 0; j < extra; ++j) {
                     rows[S] = b;
-                    tok[S] = lk ? q.lk_tok[(size_t) j] : q.draft[(size_t) j];
+                    tok[S] = adaptive_batch_suffix && b < 64 && used_sfx[b] ? suffix_tokens[suffix_offset[b] + j]
+                           : lk ? q.lk_tok[(size_t) j] : q.draft[(size_t) j];
                     pos[S] = q.p + 1 + j;
                     ++S;
                 }
@@ -19151,6 +19187,7 @@ int main(int argc, char** argv) {
                     nan_flush = true;
                     continue;
                 }
+                if (adaptive_batch_suffix && b < 64) suffix_observe[b] = !sl.stop;
                 for (int j = 0; j < keep[b]; ++j) {
                     const int32_t y = outb[first[t] + j];
                     sl.ids.push_back(tok[first[t] + j]);
@@ -19182,7 +19219,9 @@ int main(int argc, char** argv) {
                     float pp[strata::core::Dflash2Drafter::kDrafts];
                     d.note_rows(tok + first[t], kp, pos[first[t]]);
                     bool skip_df2_for_sfx = false;
-                    if (batch_sfx_on && batch_df2_skip_min > 0 && batch_df2_defer) {
+                    // Adaptive selection depends on the committed verdict and the next row budget.
+                    // Keep the normal DFlash2 proposal ready rather than betting on an unbounded probe.
+                    if (batch_sfx_on && !adaptive_batch_suffix && batch_df2_skip_min > 0 && batch_df2_defer) {
                         auto& sx = sync_batch_sfx(b);
                         int32_t probe_tok[strata::kernels::kVerifyMaxT];
                         const int pk = sx.propose(std::min<int>(batch_df2_skip_min, (int) strata::kernels::kVerifyMaxT - 1), probe_tok);
@@ -19338,6 +19377,19 @@ int main(int argc, char** argv) {
                     return false;
                 }
                 bt_commit += msd(w3, Clock::now());
+            }
+            if (adaptive_batch_suffix) {
+                const bool capture = strata::core::Verifier::graphs_made() != graphs_before;
+                const double ms = capture || in_prompt_read ? 0 : msd(w0, w1) + msd(w1, w2) + msd(w3, Clock::now());
+                for (int a = 0; a < A; ++a) {
+                    const int b = active[a];
+                    if (b >= 64 || !suffix_observe[b]) continue;
+                    const int offered = used_sfx[b] ? nrow[a] - 1 : 0;
+                    batch_sfx_policy[b].observe(offered, offered ? keep[b] - 1 : 0, ms);
+                    if (trace_batch_suffix && offered) std::fprintf(stderr,
+                        "strata suffix: slot=%d active=%d rows=%d match=%d offered=%d accepted=%d ms=%.3f capture=%d\n",
+                        b, A, S, suffix_matches[b], offered, keep[b] - 1, ms, (int) capture);
+                }
             }
             if (adapt_run.th.joinable()) {
                 const Clock::time_point wa = Clock::now();
