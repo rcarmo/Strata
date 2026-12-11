@@ -186,7 +186,7 @@ except BaseException as e:
  print('Comparison stopped:',str(e),flush=True);raise
 finally:
  stop_child()
- set_power(100);set_clock(1200)
+ set_power(100);set_clock(int(os.environ.get("QWEN4_RESTORE_CLOCK","1500")))
  if OWNED and SAFE:
   subprocess.run(['systemctl','--user','start','strata-qwen4'],check=True,timeout=60)
   for _ in range(60):
