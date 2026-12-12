@@ -36,6 +36,7 @@
 #include <cuda_runtime.h>
 #include "strata/core/nv8211.hpp"
 #endif
+#include "strata/platform/passive_wait.hpp"
 #include <atomic>
 #if defined(__cpp_lib_atomic_wait)
 #define STRATA_ATOMIC_WAIT 1   // #1488: std::atomic::wait / notify_all are a GCC 11 library feature; GCC 10 spins instead
@@ -1229,6 +1230,23 @@ struct Stager {
     std::condition_variable cv;
     std::vector<std::thread> threads;
     int device = 0;
+    const bool passive = strata::platform::passive_waits();
+    std::mutex progress_mu;
+    std::condition_variable progress_cv;
+
+    void notify_progress() {
+        if (!passive) return;
+        std::lock_guard<std::mutex> lk(progress_mu);
+        progress_cv.notify_all();
+    }
+    void finish_claim() {
+        if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) notify_progress();
+    }
+    template <class Pred> void wait_progress(Pred pred) {
+        if (pred()) return;
+        std::unique_lock<std::mutex> lk(progress_mu);
+        progress_cv.wait(lk, pred);
+    }
 
     bool init(size_t blob_bytes, int nthreads) {
         if (const char* v = std::getenv("STRATA_STAGER_RING")) kRing = std::clamp(std::atoi(v), 2, 256);
@@ -1243,7 +1261,7 @@ struct Stager {
                 pageable[(size_t) i].resize(blob_bytes);
                 buf[i] = pageable[(size_t) i].data();
             }
-            if (cudaEventCreateWithFlags(&dma_done[i], stager_sleep() ? (cudaEventDisableTiming | cudaEventBlockingSync)
+            if (cudaEventCreateWithFlags(&dma_done[i], (passive || stager_sleep()) ? (cudaEventDisableTiming | cudaEventBlockingSync)
                                                                       : cudaEventDisableTiming) != cudaSuccess) return false;
         }
         cudaGetDevice(&device);
@@ -1285,12 +1303,15 @@ struct Stager {
                 // never waits for a buffer of its own)
                 int k = 1;
                 const int j = claim(seen, batch, k);
-                if (j < 0) { active.fetch_sub(1, std::memory_order_acq_rel); break; }
+                if (j < 0) { finish_claim(); break; }
                 for (int i = j; i < j + k; ++i) {
                     // The copies run ahead of the DMAs, so most of these threads spend most of a prompt waiting here: sleep
                     // (atomic wait, and a blocking-sync event below), not a yield spin - 32 spinners took every core
                     // (Linux; see stager_sleep for Windows).
                     if (i >= kRing) {   // job i - kRing's DMA from this buffer is queued
+                        if (passive) {
+                            wait_progress([&] { return issued.load(std::memory_order_acquire) > i - kRing; });
+                        } else
 #if defined(STRATA_ATOMIC_WAIT)
                         if (stager_sleep())
                             for (int x; (x = issued.load(std::memory_order_acquire)) <= i - kRing;) issued.wait(x);
@@ -1300,7 +1321,8 @@ struct Stager {
                         // ...and its own copy into the buffer is done: `issued` is a watermark, so a job nobody waits for
                         // (the layer-major prefetch reads experts the routing may skip) can be passed while its thread still
                         // writes the buffer this job is about to fill
-                        while (!ready[(size_t) (i - kRing)].load(std::memory_order_acquire)) std::this_thread::yield();
+                        if (passive) wait_progress([&] { return ready[(size_t) (i - kRing)].load(std::memory_order_acquire) != 0; });
+                        else while (!ready[(size_t) (i - kRing)].load(std::memory_order_acquire)) std::this_thread::yield();
                     }
                     // and done - for a generation's first kRing jobs that is the previous generation's last DMA from
                     // the buffer, which nothing else waits for when a chunk ends without a sync (no MTP) or the DMA
@@ -1323,7 +1345,8 @@ struct Stager {
                     std::abort();
                 }
                 for (int i = j; i < j + k; ++i) ready[(size_t) i].store(1, std::memory_order_release);
-                active.fetch_sub(1, std::memory_order_acq_rel);
+                notify_progress();
+                finish_claim();
             }
         }
     }
@@ -1366,6 +1389,7 @@ struct Stager {
     void pass(int j) {
         if (issued.load(std::memory_order_relaxed) < j) {
             issued.store(j, std::memory_order_release);
+            notify_progress();
 #if defined(STRATA_ATOMIC_WAIT)
             issued.notify_all();
 #endif
@@ -1373,13 +1397,15 @@ struct Stager {
     }
     /// Job j's bytes, in a pinned buffer (waits for the copy).
     const uint8_t* wait(int j) {
-        while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
+        if (passive) wait_progress([&] { return ready[(size_t) j].load(std::memory_order_acquire) != 0; });
+        else while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
         return buf[j % kRing];
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
     void issued_one(int j, cudaStream_t copy) {
         cudaEventRecord(dma_done[j % kRing], copy);
         issued.store(j + 1, std::memory_order_release);
+        notify_progress();
 #if defined(STRATA_ATOMIC_WAIT)
         issued.notify_all();
 #endif
@@ -1388,10 +1414,12 @@ struct Stager {
     void finish() {
         head.store((uint64_t) gen << 32, std::memory_order_release);   // n = 0: nothing more to claim
         issued.store(1 << 30, std::memory_order_release);
+        notify_progress();
 #if defined(STRATA_ATOMIC_WAIT)
         issued.notify_all();
 #endif
-        while (active.load(std::memory_order_acquire) != 0) std::this_thread::yield();
+        if (passive) wait_progress([&] { return active.load(std::memory_order_acquire) == 0; });
+        else while (active.load(std::memory_order_acquire) != 0) std::this_thread::yield();
     }
 };
 
@@ -5188,7 +5216,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             iss_ms += ms_since(th);
                             ++iss_streamed;
                         },
-                        [] { std::this_thread::yield(); });
+                        [] {
+                            if (strata::platform::passive_waits()) strata::platform::sleep_for_doorbell();
+                            else std::this_thread::yield();
+                        });
                     rs_dropped = routed_stream::issue_walk(seq, (size_t) m.ring, rs_depth, rs_gate, a_issued, ops).dropped;
                     return;
                 }
@@ -5206,7 +5237,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
                         cover(idx);
                         if (a_stop.load(std::memory_order_acquire)) return;
-                        std::this_thread::yield();
+                        if (strata::platform::passive_waits()) strata::platform::sleep_for_doorbell();
+                        else std::this_thread::yield();
                     }
                     const StreamEntry& en = seq[idx];
                     const int sl = (int) (idx % (size_t) m.ring);
@@ -5252,7 +5284,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
         auto wait_issued = [&](size_t k) {
             if (!threaded_issue) return;
-            while (a_issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();
+            while (a_issued.load(std::memory_order_acquire) <= k) {
+                if (strata::platform::passive_waits()) strata::platform::sleep_for_doorbell();
+                else std::this_thread::yield();
+            }
         };
         // the compute stream waits for entry k's copy: on its slot's event (`slot`, as before this switch existed), or
         // (sparse_copied) on the first recorded entry at or after it.  That event's slot cannot be re-recorded before k
@@ -5262,7 +5297,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 cudaStreamWaitEvent(m.cs, m.copied[slot], 0);
                 return;
             }
-            while (a_rec.load(std::memory_order_acquire) <= k) std::this_thread::yield();
+            while (a_rec.load(std::memory_order_acquire) <= k) {
+                if (strata::platform::passive_waits()) strata::platform::sleep_for_doorbell();
+                else std::this_thread::yield();
+            }
             const size_t hi = a_rec.load(std::memory_order_acquire);
             // (hi - 1 is always recorded, so the last entry is only the fallback that covers k all the same)
             const size_t r = strata::prefill::copy_event_entry(k, hi, [&](size_t e) {
