@@ -4593,6 +4593,7 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self.gpu_thermal_gate = None
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
@@ -5673,7 +5674,8 @@ class Service:
                                                     "prefill_tok_s_mean": self._prefill_tok_s_mean()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
-                                       amd=getattr(self, "backend", None) == "hip")
+                                       amd=getattr(self, "backend", None) == "hip",
+                                       gpu_thermal_gate=self.gpu_thermal_gate)
             if getattr(self, "engine", None) is not None and hasattr(self.engine, "gpu_busy"):
                 # #1317 / #6473: the quick frozen-engine check does not end an engine whose GPU is busy (a long prompt
                 # chunk on a slow card, or one active stage of a multi-GPU split, keeps a GPU at work while the host sleeps)
@@ -7652,6 +7654,7 @@ def body_limit() -> int:
 
 
 def make_handler(svc: Service):
+    gpu_thermal_gate = getattr(svc, "gpu_thermal_gate", None)
     class Handler(BaseHTTPRequestHandler):
         timeout = PEER_STALL_S
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
@@ -8042,7 +8045,10 @@ def make_handler(svc: Service):
                     return
                 if self._authorized():
                     # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35)
-                    self._json(200, svc.metrics(all_requests="requests=all" in self.path))
+                    metrics = svc.metrics(all_requests="requests=all" in self.path)
+                    if gpu_thermal_gate is not None:
+                        metrics["gpu_thermal_gate"] = gpu_thermal_gate.snapshot()
+                    self._json(200, metrics)
                 return
             if path == "/v1/telemetry":
                 if self._authorized_telemetry():
@@ -8377,6 +8383,21 @@ def make_handler(svc: Service):
             path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
             if (path.startswith("/v1/") or path == "/completion") and self._foreign_page():
                 return
+            if gpu_thermal_gate is not None and path in (
+                "/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses",
+                "/v1/images/generations", "/load", "/v1/load",
+            ):
+                thermal = gpu_thermal_gate.snapshot()["state"]
+                if thermal != "open":
+                    code = "gpu_temperature_unavailable" if thermal == "unavailable" else "gpu_cooling"
+                    detail = ("GPU temperature is unavailable or stale" if thermal == "unavailable"
+                              else "GPU has reached the admission limit" if thermal == "hot"
+                              else "GPU has not met the cooldown requirement")
+                    message = f"GPU thermal rate limit: {detail}; retry later"
+                    body = responses_error_body(message, "rate_limit_error", code=code) if path == "/v1/responses" else {
+                        "error": {"type": "rate_limit_error", "code": code, "message": message}}
+                    self._json(429, body, retry_after=gpu_thermal_gate.retry_after_s)
+                    return
             if path == "/settings":
                 self._settings()
                 return
@@ -9981,6 +10002,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                          "(also \"loop_direct_t1\": true in the config)")
     launch_args = list(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(launch_args)
+    gpu_thermal_gate = None
+    if "STRATA_GPU_THERMAL_HOT_C" in os.environ:
+        from serve.gpu_thermal import GpuThermalGate, thermal_settings
+        try:
+            gpu_thermal_gate = GpuThermalGate(**thermal_settings())
+        except ValueError as exc:
+            ap.error(str(exc))
     if a.engine == "strata" and (_rt := rttime_limit_note()):   # #3238: say it before the first unexplained -9
         print("[strata] WARNING: " + _rt, flush=True)
     global OPENS_BROWSER
@@ -10513,6 +10541,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
               f"chat: {', '.join(hub.servers)}", flush=True)
         hub.start()
         atexit.register(hub.close)                      # the servers Strata started end with it
+    svc.gpu_thermal_gate = gpu_thermal_gate
     httpd = serve(svc, host=a.host, port=a.port)
     bound_port = httpd.server_address[1]               # --port 0: report the port the OS actually assigned
     svc.start_idle_unload()

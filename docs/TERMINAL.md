@@ -267,6 +267,22 @@ Logs shows recent **redacted request transitions** from the versioned telemetry 
 
 The [wide four-GPU Serving preview](terminal-previews/serving-110-color.png), [80-column parallel-request preview](terminal-previews/serving-80-light.png), [80-column recent-request detail preview](terminal-previews/requests-80-detail.png), [80-column slot detail preview](terminal-previews/serving-80-slot-detail.png) and [wide four-stage mapping preview](terminal-previews/serving-110-stages.png) and [wide sampled batching preview](terminal-previews/serving-110-batch-sample.png) are **layout fixtures**, with illustrative values. They are not hardware runs or benchmark results.
 
+## Limit new requests by GPU temperature
+
+Set `STRATA_GPU_THERMAL_HOT_C` in the server's environment to enable GPU admission, for example `STRATA_GPU_THERMAL_HOT_C=72 strata serve`. Choose limits for the temperature reported by your driver. Without this variable, the server behaves as before.
+
+| Setting | Meaning | Default when enabled |
+| --- | --- | --- |
+| `STRATA_GPU_THERMAL_HOT_C` | Pause at or above this temperature in °C | Required |
+| `STRATA_GPU_THERMAL_COOL_C` | Cooldown counts at or below this temperature in °C | 7 °C below the pause limit, at least 0 °C |
+| `STRATA_GPU_THERMAL_COOLDOWN_S` | Time the GPUs must stay cool before admission resumes | 30 seconds |
+| `STRATA_GPU_THERMAL_MAX_AGE_S` | Maximum age of a temperature reading | 15 seconds |
+| `STRATA_GPU_THERMAL_RETRY_AFTER_S` | Retry hint in a refusal | 30 seconds |
+
+Use whole numbers. The cool limit must be at least 0 °C and below the hot limit (maximum 125 °C). Set maximum age above the sampler's idle interval of 10 seconds. An enabled gate waits for cool readings at startup and closes if any monitored GPU's temperature is missing or stale.
+
+Inference and model loads refused by the gate return HTTP 429 with `Retry-After`, before a slot is reserved or a stream starts. Already accepted work and health checks continue. Authenticated `GET /metrics` reports the sensor and policy under `gpu_thermal_gate`. This setting does not change the GPU's clocks, fan, power or thermal protections.
+
 ## Reading the Serving view
 
 The [schema v1 telemetry field matrix](TERMINAL_TELEMETRY_FIELDS.md) gives each displayed value's source, unit, scope, sensitivity and missing-data rule. Use it when connecting another UI or consuming `status --json`.

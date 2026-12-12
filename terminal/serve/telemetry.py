@@ -1864,7 +1864,7 @@ class Telemetry:
     ACTIVE_INTERVAL_S = 1.0
     IDLE_AFTER_S = 15.0
     IDLE_INTERVAL_S = 10.0
-    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False):
+    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, gpu_thermal_gate=None):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
@@ -1876,6 +1876,10 @@ class Telemetry:
         self.now: dict = {}
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
         idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
+        self.gpu_thermal_gate = gpu_thermal_gate
+        self.gpu_expected = len(set(idx))
+        if gpu_thermal_gate is not None:
+            idx = list(dict.fromkeys(idx))
         self.gpus = [(i, monitor_reader(i, amd)) for i in idx]
         self.gpus = [(i, g) for i, g in self.gpus if g.ok()] or self.gpus[:1]
         self.gpu = self.gpus[0][1]
@@ -2019,6 +2023,8 @@ class Telemetry:
                     complained = True
                 self._wait_next()
                 continue
+            if self.gpu_thermal_gate is not None:
+                self.gpu_thermal_gate.observe(self._gpu_admission_temperature(s))
             with self.lock:
                 self.now = s
                 for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
@@ -2026,6 +2032,14 @@ class Telemetry:
                     v = s.get(k)
                     self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
             self._wait_next()
+
+    def _gpu_admission_temperature(self, sample):
+        cards = sample.get("gpus") or []
+        if self.gpu_expected == 1:
+            return sample.get("gpu_temp")
+        if len(cards) != self.gpu_expected or any(not isinstance(g.get("temp"), (int, float)) or not 0 <= g["temp"] <= 150 for g in cards):
+            return None
+        return max(g["temp"] for g in cards)
 
     def snapshot(self):
         self._last_read = time.monotonic()
