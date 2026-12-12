@@ -33,7 +33,7 @@ def gpu_cards_block(text: str) -> str:
 
 STUBS = """
 const els = {};
-const $ = (id) => (els[id] ||= {id, textContent: "", innerHTML: "", title: ""});
+const $ = (id) => (els[id] ||= {id, textContent: "", innerHTML: "", title: "", style: {}});
 const esc = (s) => String(s);
 const fmt = (n, d = 0) => (n == null ? "–" : Number(n).toFixed(d));
 const gb = (b, d = 1) => (b == null ? "–" : fmt(b / 1073741824, d));
@@ -45,9 +45,11 @@ const spark = () => {};
 class GpuNote(unittest.TestCase):
     def cards(self, hw, st, eng=None):
         app = (WEB / "app.js").read_text(encoding="utf-8")
-        script = (STUBS + function_source(app, "setMetric") +
+        script = (STUBS + function_source(app, "setMetric") + function_source(app, "renderTemperatureMeter") +
+                  function_source(app, "renderGpuTemperature") +
                   f"function run(hw, st, eng, h) {{\n{gpu_cards_block(app)}\n}}\n"
                   f"run({json.dumps(hw)}, {json.dumps(st)}, {json.dumps(eng or {})}, {{}});\n"
+                  f"renderGpuTemperature({{hardware:{json.dumps(hw)}, hardware_static:{json.dumps(st)}}}, false);\n"
                   "console.log(JSON.stringify(Object.fromEntries(['temp', 'power', 'pcie', 'gpu'].map(k => "
                   "[k, [$('mv-' + k).innerHTML, $('ms-' + k).textContent, $('ms-' + k).title]]))));")
         return run_node(script)

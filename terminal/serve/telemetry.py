@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import collections
 import ctypes
+import glob
 import os
 from strata_control import sysinfo
 import re
@@ -1834,6 +1835,70 @@ class _CpuRamFallback:
             return None, None
 
 
+class _CpuTemperature:
+    """Hottest readable local CPU sensor; prefer package/die readings to cores and thermal zones."""
+
+    def __init__(self, sysfs=None):
+        self.sysfs = sysfs or SYSFS
+        self.paths = []
+        self.next_scan = 0.0
+
+    @staticmethod
+    def _read(path):
+        try:
+            with open(path, encoding="ascii", errors="replace") as fh:
+                return fh.read(128).strip()
+        except OSError:
+            return ""
+
+    def _discover(self):
+        primary, secondary, zones = [], [], []
+        for hw in glob.glob(os.path.join(self.sysfs, "class/hwmon/hwmon*")):
+            driver = self._read(os.path.join(hw, "name"))
+            if driver not in {"coretemp", "k10temp", "zenpower", "cpu_thermal", "cpu-thermal"}:
+                continue
+            for path in glob.glob(os.path.join(hw, "temp[0-9]*_input")):
+                label = self._read(path.removesuffix("_input") + "_label")
+                if driver == "coretemp":
+                    if label.startswith("Package id "):
+                        primary.append((path, label))
+                    elif label.startswith("Core "):
+                        secondary.append((path, label))
+                elif driver in {"k10temp", "zenpower"}:
+                    if label == "Tdie":
+                        primary.append((path, label))
+                    elif label == "Tctl" or (not label and os.path.basename(path) == "temp1_input"):
+                        secondary.append((path, "Tctl"))
+                elif os.path.basename(path) == "temp1_input":
+                    primary.append((path, "CPU thermal sensor"))
+        for zone in glob.glob(os.path.join(self.sysfs, "class/thermal/thermal_zone*")):
+            kind = self._read(os.path.join(zone, "type"))
+            # ACPI, GPU and other board sensors are not reliable proxies for the CPU.
+            if kind in {"x86_pkg_temp", "cpu-thermal", "cpu_thermal", "cpu0-thermal"}:
+                zones.append((os.path.join(zone, "temp"), kind))
+        return primary, secondary, zones
+
+    def read(self):
+        if not sys.platform.startswith("linux"):
+            return None, None
+        now = time.monotonic()
+        if now >= self.next_scan:
+            self.paths = self._discover()
+            self.next_scan = now + 30
+        for paths in self.paths:
+            values = []
+            for path, label in paths:
+                try:
+                    temp = int(self._read(path)) / 1000
+                except ValueError:
+                    continue
+                if -40 <= temp <= 150:
+                    values.append((temp, label))
+            if values:
+                return max(values)
+        return None, None
+
+
 # ------------------------------------------------------------------------------------------------ the sampler
 # usable bandwidth of one lane per PCIe generation, GB/s (after the line code): only the ORDER matters here
 PCIE_LANE_GBS = {1: 0.25, 2: 0.5, 3: 0.985, 4: 1.969, 5: 3.938, 6: 7.563}
@@ -1864,7 +1929,8 @@ class Telemetry:
     ACTIVE_INTERVAL_S = 1.0
     IDLE_AFTER_S = 15.0
     IDLE_INTERVAL_S = 10.0
-    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, gpu_thermal_gate=None):
+    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, gpu_thermal_gate=None,
+                 cpu_thermal_gate=None, read_cpu_temperature=False):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
@@ -1877,6 +1943,9 @@ class Telemetry:
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
         idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
         self.gpu_thermal_gate = gpu_thermal_gate
+        self.cpu_thermal_gate = cpu_thermal_gate
+        self.cpu_temperature = _CpuTemperature() if read_cpu_temperature else None
+        self._cpu_sampled_at = None
         self.gpu_expected = len(set(idx))
         if gpu_thermal_gate is not None:
             idx = list(dict.fromkeys(idx))
@@ -2017,6 +2086,9 @@ class Telemetry:
         while not self._stop.is_set():
             try:
                 s = self.sample()
+                if self.cpu_temperature is not None:
+                    s["cpu_temp"], s["cpu_temp_sensor"] = self.cpu_temperature.read()
+                    cpu_sampled_at = time.monotonic()
             except Exception as e:                    # noqa: BLE001 - a monitor must outlive its source
                 if not complained:                    # once, not once a second
                     print(f"[strata] metrics: a sample failed ({e}); the sampler keeps trying", flush=True)
@@ -2025,8 +2097,12 @@ class Telemetry:
                 continue
             if self.gpu_thermal_gate is not None:
                 self.gpu_thermal_gate.observe(self._gpu_admission_temperature(s))
+            if self.cpu_thermal_gate is not None:
+                self.cpu_thermal_gate.observe(s["cpu_temp"])
             with self.lock:
                 self.now = s
+                if self.cpu_temperature is not None:
+                    self._cpu_sampled_at = cpu_sampled_at
                 for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
                           "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
                     v = s.get(k)
@@ -2048,5 +2124,8 @@ class Telemetry:
                 if self._idle_wait:
                     self._wake.notify_all()
         with self.lock:
-            return {"now": dict(self.now), "history": {k: list(v) for k, v in self.hist.items()},
+            now = dict(self.now)
+            if self._cpu_sampled_at is not None:
+                now["cpu_sample_age_s"] = round(time.monotonic() - self._cpu_sampled_at, 1)
+            return {"now": now, "history": {k: list(v) for k, v in self.hist.items()},
                     "static": dict(self.static)}

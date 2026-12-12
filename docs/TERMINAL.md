@@ -267,21 +267,30 @@ Logs shows recent **redacted request transitions** from the versioned telemetry 
 
 The [wide four-GPU Serving preview](terminal-previews/serving-110-color.png), [80-column parallel-request preview](terminal-previews/serving-80-light.png), [80-column recent-request detail preview](terminal-previews/requests-80-detail.png), [80-column slot detail preview](terminal-previews/serving-80-slot-detail.png) and [wide four-stage mapping preview](terminal-previews/serving-110-stages.png) and [wide sampled batching preview](terminal-previews/serving-110-batch-sample.png) are **layout fixtures**, with illustrative values. They are not hardware runs or benchmark results.
 
-## Limit new requests by GPU temperature
+## Limit new requests by CPU or GPU temperature
 
-Set `STRATA_GPU_THERMAL_HOT_C` in the server's environment to enable GPU admission, for example `STRATA_GPU_THERMAL_HOT_C=72 strata serve`. Choose limits for the temperature reported by your driver. Without this variable, the server behaves as before.
+Overlapping or sustained inference can keep an unattended machine hot enough to risk an emergency thermal shutdown. Temperature admission limits additional load while the machine cools. It leaves accepted work running, so it cannot stop a runaway request already in progress. Keep the system's hardware protections enabled.
 
-| Setting | Meaning | Default when enabled |
+Set `STRATA_CPU_THERMAL_HOT_C`, `STRATA_GPU_THERMAL_HOT_C` or both in the server's environment. With neither set, no gate is enabled. Choose limits for the temperature each driver or feed reports.
+
+| Setting suffix (prefix with `STRATA_CPU_THERMAL_` or `STRATA_GPU_THERMAL_`) | Meaning | Default when enabled |
 | --- | --- | --- |
-| `STRATA_GPU_THERMAL_HOT_C` | Pause at or above this temperature in °C | Required |
-| `STRATA_GPU_THERMAL_COOL_C` | Cooldown counts at or below this temperature in °C | 7 °C below the pause limit, at least 0 °C |
-| `STRATA_GPU_THERMAL_COOLDOWN_S` | Time the GPUs must stay cool before admission resumes | 30 seconds |
-| `STRATA_GPU_THERMAL_MAX_AGE_S` | Maximum age of a temperature reading | 15 seconds |
-| `STRATA_GPU_THERMAL_RETRY_AFTER_S` | Retry hint in a refusal | 30 seconds |
+| `HOT_C` | Pause at or above this temperature in °C | Required |
+| `COOL_C` | Cooldown counts at or below this temperature in °C | 7 °C below the pause limit, at least 0 °C |
+| `COOLDOWN_S` | Time fresh readings must stay at or below the cool limit | 30 seconds |
+| `MAX_AGE_S` | Maximum age of a temperature reading | 60 seconds for CPU, 15 for GPU |
+| `RETRY_AFTER_S` | Retry hint in a refusal | 30 seconds |
 
-Use whole numbers. The cool limit must be at least 0 °C and below the hot limit (maximum 125 °C). Set maximum age above the sampler's idle interval of 10 seconds. An enabled gate waits for cool readings at startup and closes if any monitored GPU's temperature is missing or stale.
+Use whole numbers. The cool limit must be at least 0 °C and below the hot limit (maximum 125 °C). Set maximum age above the sensor's publication interval (the local sampler can wait 10 seconds at idle). A gate starts closed and needs fresh cool readings before it opens. The GPU gate uses the hottest GPU monitored by the server, and closes if any monitored GPU cannot be read.
 
-Inference and model loads refused by the gate return HTTP 429 with `Retry-After`, before a slot is reserved or a stream starts. Already accepted work and health checks continue. Authenticated `GET /metrics` reports the sensor and policy under `gpu_thermal_gate`. This setting does not change the GPU's clocks, fan, power or thermal protections.
+CPU admission reads a local Linux CPU sensor by default. To use a physical host sensor from a VM, configure either of these HTTP(S) sources:
+
+* `STRATA_CPU_THERMAL_PROMETHEUS_URL` and `STRATA_CPU_THERMAL_PROMETHEUS_SERIES`: the exposition endpoint and the complete series name with its exact label text and order. The selected line must supply an epoch timestamp in milliseconds.
+* `STRATA_CPU_THERMAL_GRAPHITE_URL` and `STRATA_CPU_THERMAL_GRAPHITE_METRIC`: the Graphite base URL and exact `render` series, with timestamped values in °C.
+
+For example, set `STRATA_CPU_THERMAL_PROMETHEUS_SERIES='cpu_package_c{host="example"}'` for a feed line `cpu_package_c{host="example"} 52 1760000000000`. Both feeds are optional; if supplied together, they should report the same sensor. Use a dedicated endpoint or limit the exported series: responses larger than 16 KiB are rejected. Scraping a repeated value does not refresh its timestamp. The web Monitor can display a fresh local CPU reading while a remote gate remains closed.
+
+When either enabled gate is closed, new inference and model loads return HTTP 429 with `Retry-After`, before a slot is reserved or a stream starts. Health, unload and accepted work continue. JSON `GET /metrics` reports enabled gates as `cpu_thermal_gate` or `gpu_thermal_gate`; the web Monitor shows the same limits and states.
 
 ## Reading the Serving view
 

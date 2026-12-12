@@ -1,21 +1,24 @@
-"""Local GPU admission policy, fed by the existing hardware sampler."""
+"""Temperature admission using fresh readings from the local hardware sampler."""
 
 import os
 import threading
 import time
 
 
-def thermal_settings():
+def thermal_settings(device):
     """Read and validate the service's opt-in thermal settings at startup."""
-    prefix = "STRATA_GPU_THERMAL_"
+    prefix = f"STRATA_{device.upper()}_THERMAL_"
     fields = {"hot_c": "HOT_C", "cool_c": "COOL_C", "cool_s": "COOLDOWN_S",
               "max_age_s": "MAX_AGE_S", "retry_after_s": "RETRY_AFTER_S"}
+    defaults = {key: getattr(SampledThermalGate, key) for key in fields}
+    if device == "cpu":
+        defaults.update(hot_c=75, max_age_s=60)
     settings = {}
     for key, suffix in fields.items():
         name = prefix + suffix
         raw = os.environ.get(name)
         try:
-            settings[key] = getattr(GpuThermalGate, key) if raw is None else int(raw)
+            settings[key] = defaults[key] if raw is None else int(raw)
         except ValueError:
             raise ValueError(f"{name} must be a whole number") from None
     if os.environ.get(prefix + "COOL_C") is None:
@@ -29,7 +32,7 @@ def thermal_settings():
     return settings
 
 
-class GpuThermalGate:
+class SampledThermalGate:
     hot_c = 72
     cool_c = 65
     cool_s = 30
@@ -51,7 +54,7 @@ class GpuThermalGate:
         return False
 
     def observe(self, temp):
-        """Use the hottest active GPU, or None when any active GPU cannot be read."""
+        """Use a fresh temperature, or None when the required sensor is unavailable."""
         with self.lock:
             now = time.monotonic()
             self._expire(now)
