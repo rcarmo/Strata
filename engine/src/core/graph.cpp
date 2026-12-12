@@ -1,3 +1,4 @@
+#include "strata/platform/passive_wait.hpp"
 // src/core/graph.cpp - P2.S5: the GraphRegistry implementation.
 #include "strata/core/graph.hpp"
 
@@ -97,7 +98,8 @@ bool CapturedGraph::wait_ms(int timeout_ms) const {
         if (q == cudaSuccess) return true;
         if (q != cudaErrorNotReady) return false;   // a real error, not "not finished"
         if (std::chrono::steady_clock::now() >= deadline) return false;
-        for (int i = 0; i < 64; ++i) strata_cpu_pause();
+        if (strata::platform::passive_waits()) strata::platform::sleep_for_doorbell();
+        else for (int i = 0; i < 64; ++i) strata_cpu_pause();
     }
 }
 

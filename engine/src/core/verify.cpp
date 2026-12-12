@@ -123,6 +123,7 @@ bool nv8211_batch_wide() {
 #include <mutex>
 #include <string>
 #include <optional>
+#include "strata/platform/passive_wait.hpp"
 #include <thread>
 #include <vector>
 #include <chrono>
@@ -4856,8 +4857,12 @@ bool Verifier::adapt_gate_wait(int32_t layer, std::string& err) {
             progress_at("verify window: waiting for the adaptive tier's copies of layer", layer);
             announced = true;
         }
-        strata_cpu_pause();
-        if ((++spins & 1023u) != 0) continue;
+        if (strata::platform::passive_waits()) {
+            strata::platform::sleep_for_doorbell();
+        } else {
+            strata_cpu_pause();
+            if ((++spins & 1023u) != 0) continue;
+        }
         if (Clock::now() - t0 > std::chrono::seconds(20)) {
             // the release drains the window's own streams, never the tier's copy stream: say so, and hand out the
             // gate's words and this window's GPU breadcrumbs (STRATA_VERIFY_TRACE) - the last landed layer is the
@@ -5283,8 +5288,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }();
         bool republished = false;
         while (*seq < want) {
-            strata_cpu_pause();
-            if ((++spins & 1023u) != 0) continue;
+            if (strata::platform::passive_waits()) {
+                strata::platform::sleep_for_doorbell();
+            } else {
+                strata_cpu_pause();
+                if ((++spins & 1023u) != 0) continue;
+            }
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
@@ -7049,8 +7058,12 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         uint32_t spins = 0;
         progress_at("verify batch: waiting for the GPU to reach layer", l);
         while (*seq < want) {
-            strata_cpu_pause();
-            if ((++spins & 1023u) != 0) continue;
+            if (strata::platform::passive_waits()) {
+                strata::platform::sleep_for_doorbell();
+            } else {
+                strata_cpu_pause();
+                if ((++spins & 1023u) != 0) continue;
+            }
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
@@ -7879,7 +7892,10 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     const Clock::time_point t0 = Clock::now();
     if (commit_live_) {   // its graph reads the words below when it starts: the previous one has (a window ago)
         cudaError_t q;
-        while ((q = cudaEventQuery(ev_commit_)) == cudaErrorNotReady) strata_cpu_pause();
+        while ((q = cudaEventQuery(ev_commit_)) == cudaErrorNotReady) {
+            if (strata::platform::passive_waits()) strata::platform::sleep_for_doorbell();
+            else strata_cpu_pause();
+        }
         if (q != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(q); return false; }
     }
     h_commit_[0] = n_keep;

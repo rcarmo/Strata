@@ -12,6 +12,7 @@
 #include <cmath>
 #include <chrono>
 #include "strata/platform/cpu_relax.hpp"
+#include "strata/platform/passive_wait.hpp"
 #if defined(_MSC_VER)
 #include <intrin.h>   // __cpuidex, __rdtsc (STRATA_POOL_UMWAIT)
 #endif
@@ -863,7 +864,7 @@ void ExpertPool::diag(std::FILE* f) const {
 }
 
 ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity affinity, int tasks)
-    : tasks_(tasks), host_works_(host_works), affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
+    : tasks_(tasks), host_works_(host_works), affinity_(affinity), topo_(detect_cpu_topology(true, affinity)), passive_(strata::platform::passive_waits()) {
     if (tasks < 0 || tasks > kMaxTasks) throw std::invalid_argument("expert pool tasks must be in 0..4096");
     pinned_ = pin;
     layout_ = logical_cpu_layout();   // now, before anything pins the caller (Linux reads the calling thread's allowed CPUs)
@@ -1130,6 +1131,7 @@ void ExpertPool::worker(int id) {
     // `run()` - which waits for `parked_ == n_` before publishing - then deadlocks.  It deadlocks on the very
     // first call, which is the good case; a version that deadlocked on the second would be far worse.
     parked_of(id).fetch_add(1, std::memory_order_acq_rel);
+    notify_progress();
     for (;;) {
         // Park: wait for work.  `_mm_pause` rather than a bare spin because it yields the pipeline to the
         // sibling hyperthread; `epoch_` is bumped once per LAYER, not once per expert, so most of these
@@ -1149,7 +1151,15 @@ void ExpertPool::worker(int id) {
         const uint64_t um_esc = umwait_escalate();
         const uint64_t um_t0 = um != 0 && um_esc != 0 ? __rdtsc() : 0;
 #endif
-        while (epoch_.load(std::memory_order_acquire) == seen) {
+        if (passive_) {
+            std::unique_lock<std::mutex> lk(sleep_mu_);
+            wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);
+            sleepers_.fetch_add(1, std::memory_order_seq_cst);
+            sleep_cv_.wait(lk, [&] {
+                return epoch_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_relaxed);
+            });
+            sleepers_.fetch_sub(1, std::memory_order_relaxed);
+        } else while (epoch_.load(std::memory_order_acquire) == seen) {
             if (stop_.load(std::memory_order_relaxed)) return;
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
             if (um != 0) {   // STRATA_POOL_UMWAIT: wake on the publish's write to epoch_, or after `um` cycles
@@ -1190,6 +1200,7 @@ void ExpertPool::worker(int id) {
         wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
         wack_[(size_t) id].store(seen, std::memory_order_release);   // this batch is over for this worker (before it counts as parked again)
         parked_of(id).fetch_add(1, std::memory_order_acq_rel);   // back at the park
+        notify_progress();
     }
 }
 
@@ -1286,11 +1297,19 @@ uint32_t ExpertPool::begin_batch(int n) {
     return e;
 }
 
+void ExpertPool::notify_progress() {
+    if (!passive_) return;
+    std::lock_guard<std::mutex> lk(progress_mu_);
+    progress_cv_.notify_all();
+}
+
 void ExpertPool::wait_parked(const char* what) {
     hstate_.store(kWaitParked, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
-    if (pf_inflight_)   // a prefetch still reading stops at its next check; the batch below must not wait for it
+    if (pf_inflight_) {
         pf_abort_.store(true, std::memory_order_release);
+        notify_progress();
+    }
     struct PfEnd {
         ExpertPool* p;
         ~PfEnd() {
@@ -1302,12 +1321,18 @@ void ExpertPool::wait_parked(const char* what) {
     // 'every worker parked' is not enough while a prefetch is in flight (issue #35): nobody waits for that batch, a worker that slept through its publish still counts as parked, wakes
     // late, and would then run the prefetch's all-workers barrier with the abort flag already cleared below (pool_tasks_test stalled 6 of 6 on a 13900K, always in prefetch_task).
     // So the host also waits until every worker has finished that batch; the abort flag keeps a late worker from doing the work of it.
-    while (parked_count() != (uint32_t) n_ || (pf_inflight_ && !pf_acked())) {
-        strata_cpu_pause();
-        if ((++spins & 1023u) != 0) continue;
+    auto parked = [&] { return parked_count() == (uint32_t) n_ && (!pf_inflight_ || pf_acked()); };
+    while (!parked()) {
+        if (passive_) {
+            std::unique_lock<std::mutex> lk(progress_mu_);
+            if (progress_cv_.wait_for(lk, kStall, parked)) return;
+        } else {
+            strata_cpu_pause();
+            if ((++spins & 1023u) != 0) continue;
+        }
         const auto now = std::chrono::steady_clock::now();
         if (spins == 1024u) t0 = now;
-        else if (now - t0 > kStall) {
+        else if (passive_ || now - t0 > kStall) {
             std::fprintf(stderr, "strata: the CPU expert pool stalled %s (%u of %d workers parked)%s - stopping the engine "
                                  "so the server can start it again (issue #29)\n",
                          what, parked_count(), n_, numa_counters().c_str());
@@ -1325,18 +1350,25 @@ void ExpertPool::wait_done(int n) {
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     uint32_t spins = 0, seen = 0;
     std::chrono::steady_clock::time_point t0{};
-    for (;;) {
+    auto completed = [&] {
+        if (!numa_phase()) return done_.load(std::memory_order_acquire);
         uint32_t d = 0;
-        if (numa_phase())   // the slices' counts, each bounded by its tasks: the sum is n only when every slice is done
-            for (int k = 0; k < numa_n_; ++k) d += nsync_[(size_t) k].done.load(std::memory_order_acquire);
-        else
-            d = done_.load(std::memory_order_acquire);
-        if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
-        strata_cpu_pause();
-        if ((++spins & 1023u) != 0) continue;
+        for (int k = 0; k < numa_n_; ++k) d += nsync_[(size_t) k].done.load(std::memory_order_acquire);
+        return d;
+    };
+    for (;;) {
+        const uint32_t d = completed();
+        if (d >= (uint32_t) n) return;
+        if (passive_) {
+            std::unique_lock<std::mutex> lk(progress_mu_);
+            if (progress_cv_.wait_for(lk, kStall, [&] { return completed() != d; })) continue;
+        } else {
+            strata_cpu_pause();
+            if ((++spins & 1023u) != 0) continue;
+        }
         const auto now = std::chrono::steady_clock::now();
-        if (spins == 1024u || d != seen) { t0 = now; seen = d; }     // progress restarts the clock
-        else if (now - t0 > kStall) {
+        if (!passive_ && (spins == 1024u || d != seen)) { t0 = now; seen = d; }     // progress restarts the clock
+        else if (passive_ || now - t0 > kStall) {
             std::fprintf(stderr, "strata: the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked%s - "
                                  "stopping the engine so the server can start it again (issue #29)\n",
                          d, n, parked_count(), n_, numa_counters().c_str());
@@ -1540,20 +1572,31 @@ void ExpertPool::dep_task(int i) {
             native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
         else
             native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
-        dep_[(size_t) e].gu_left.fetch_sub(1, std::memory_order_release);   // the rows above are visible to whoever sees the count reach 0
+        auto& remaining = dep_[(size_t) e].gu_left;
+        if (remaining.fetch_sub(1, std::memory_order_release) == 1) notify_progress();   // the rows above are visible to whoever sees the count reach 0
         return;
     }
     const int j = i - ngu;
     const int e = j / dep_k_dn_, p = j % dep_k_dn_;
     DepExpert& d = dep_[(size_t) e];
-    while (d.gu_left.load(std::memory_order_acquire) > 0) strata_cpu_pause();   // this expert's gate/up tasks all claimed earlier: one of them is running
+    auto wait_for_dependency = [&](const auto& ready) {
+        if (ready()) return;
+        if (passive_) {
+            std::unique_lock<std::mutex> lk(progress_mu_);
+            progress_cv_.wait(lk, ready);
+        } else {
+            while (!ready()) strata_cpu_pause();
+        }
+    };
+    wait_for_dependency([&] { return d.gu_left.load(std::memory_order_acquire) == 0; });
     int expect = 0;
     SplitBufMulti& sb = split_multi_[(size_t) e];
     if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acquire)) {
         for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
         d.quant.store(2, std::memory_order_release);
+        notify_progress();
     } else {
-        while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
+        wait_for_dependency([&] { return d.quant.load(std::memory_order_acquire) == 2; });
     }
     const int h = (int) f.n_embd;
     const int r0 = (int) ((int64_t) h * p / dep_k_dn_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_dn_);
@@ -1826,8 +1869,12 @@ void ExpertPool::prefetch_task(int j) {
         }
     }
     // 2. every worker's logits are in
-    pf_arrive_.fetch_add(1, std::memory_order_acq_rel);
-    while (pf_arrive_.load(std::memory_order_acquire) < W) {
+    if (pf_arrive_.fetch_add(1, std::memory_order_acq_rel) + 1 == W) notify_progress();
+    if (passive_) {
+        std::unique_lock<std::mutex> lk(progress_mu_);
+        progress_cv_.wait(lk, [&] { return pf_arrive_.load(std::memory_order_acquire) >= W || stop(); });
+        if (stop()) return;
+    } else while (pf_arrive_.load(std::memory_order_acquire) < W) {
         if (stop()) return;
         strata_cpu_pause();
     }
