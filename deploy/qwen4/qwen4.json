@@ -1,5 +1,5 @@
 {
-  "exe": "/home/agent/.local/lib/strata/qwen4-0.1.77-sm86-cuda12/strata",
+  "exe": "/home/agent/.local/lib/strata/qwen4-0.1.77-sm86-cuda12-passive/strata",
   "args": [
     "--serve",
     "--pack",
@@ -49,7 +49,7 @@
     "--conversation-spill-dir",
     "/home/agent/.local/state/strata-qwen4/conversation-spill-ud-iq4-xs"
   ],
-  "cwd": "/home/agent/.local/lib/strata/qwen4-0.1.77-sm86-cuda12",
+  "cwd": "/home/agent/.local/lib/strata/qwen4-0.1.77-sm86-cuda12-passive",
   "lib_dirs": [
     "/home/agent/.local/lib/strata/qwen4-0.1.77-sm86-cuda12"
   ],
@@ -74,7 +74,7 @@
     "https://sandbox.shire-bearded.ts.net:8444"
   ],
   "env": {
-    "STRATA_POOL_SPIN_US": "1000",
+    "STRATA_POOL_SPIN_US": "0",
     "STRATA_ROUTE_TAIL_SKIP": "0",
     "STRATA_ROUTE_PRIOR": "0",
     "STRATA_Q8_V70": "1",
@@ -82,7 +82,8 @@
     "STRATA_ATTN_PF": "1",
     "STRATA_MOE_SH9": "1",
     "STRATA_HC_Q8_UP32": "1",
-    "STRATA_UC_SWZ": "1"
+    "STRATA_UC_SWZ": "1",
+    "STRATA_PASSIVE_WAITS": "1"
   },
   "allowed_hosts": [
     "sandbox.shire-bearded.ts.net"

@@ -1,6 +1,6 @@
 ## Opt-in 127-token suffix drafts
 
-The RTX 3060 can verify one anchor and 127 suffix drafts in a single CUDA window. The separate 0.1.77 candidate is installed at `/home/agent/.local/lib/strata/qwen4-0.1.77-sm86-cuda12-wide127/strata`. `BUILD.json` records its source and binary digest; the bundle uses the installed 0.1.77 CUDA libraries. Production still uses the original engine with suffix drafting off.
+The RTX 3060 can verify one anchor and 127 suffix drafts in a single CUDA window. The separate 0.1.77 candidate is installed at `/home/agent/.local/lib/strata/qwen4-0.1.77-sm86-cuda12-wide127/strata`. `BUILD.json` records its source and binary digest; the bundle uses the installed 0.1.77 CUDA libraries. Production uses a separate 0.1.77 bundle with passive host waits and suffix drafting off.
 
 Use `/home/agent/.config/strata/qwen4-wide127-trial.json` with the installed Python server for an isolated trial on `127.0.0.1:18112`. It uses separate conversation spill state and the existing model assets. Do not start it alongside production on the same GPU. At an idle boundary, run the trial under an outer deadline and a cleanup trap that stops the candidate before starting the unchanged `strata-qwen4.service` again. Keep the 100 W, 405-1500 MHz and 65 °C settings; abort on 72 °C, a new Xid, less than 960 MiB free VRAM or failed monitoring. Check the original LAN and HTTPS endpoints after restoring production.
 
