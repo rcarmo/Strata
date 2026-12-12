@@ -1,5 +1,12 @@
 # AGENTS.md
 
+## Local build and test scratch
+
+The canonical project name is `strata`. `make paths` shows the paths resolved by `scripts/project-tmp.sh`. Locally the resolver prefers `/workspace/tmp/strata`, with `/tmp/strata` as the system fallback. CI uses `RUNNER_TEMP`, inherited `TMPDIR`, then the system temp base, appending `/strata`. Absolute `PROJECT_TMP_BASE` or a validated project-named `PROJECT_TMP_ROOT` may override that selection; both must agree when supplied.
+
+Use `scripts/with-qwen4-env.sh` before running local builds, tests or benchmarks. Set `STRATA_QWEN4_PURPOSE` to a stable, project-specific name for the run. The wrapper directs `TMPDIR`, `TMP`, `TEMP`, `STRATA_TEST_TMPDIR` and CMake scratch to the owned run/build paths; CUDA, Python, Bun/npm, Hugging Face, pip, uv and XDG caches use `cache/` under the resolved root. Remove only completed owned builds, tests, logs and run scratch, including profiles immediately after analysis. Preserve live state, assets and unrelated runs.
+
+
 Version 0.2.29, engine 0.1.74. The public model families are
 Qwen3.8-Flash-Next and Qwen3.6-35B-A3B. Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
 source-backed claims. Articles and videos should use **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.
