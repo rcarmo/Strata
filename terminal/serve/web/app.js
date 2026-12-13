@@ -86,6 +86,7 @@ function showTab(name) {
   if (tab === "monitor") loadMcp();
   if (tab === "about") loadConfig();
   if (lastMetrics) render(lastMetrics);
+  else if (tab === "monitor" && temperatureMetricsOffline) renderTemperatures(null, true);
 }
 for (const b of document.querySelectorAll(".st-tab")) b.onclick = () => showTab(b.dataset.tab);
 window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
@@ -166,13 +167,14 @@ const METRICS = [
    hint: "Share of the time the GPU had work to do. It does not say how much of its compute is in use."},
   {key: "vram", label: "VRAM", icon: "layers", unit: "GB", series: "gpu_mem_used"},
   {key: "temp", label: "GPU temp", icon: "thermometer", unit: "°C", series: "gpu_temp", tone: "warn"},
+  {key: "cpu-temp", label: "CPU temp", icon: "thermometer", unit: "°C", tone: "warn"},
   {key: "power", label: "Power", icon: "bolt", unit: "W", series: "gpu_power"},
   {key: "pcie", label: "PCIe", icon: "link", unit: "", series: "gpu_pcie_rx_mb", tone: "info"},
   {key: "cpu", label: "CPU", icon: "cpu", unit: "%", series: "cpu", max: 100},
   {key: "disk", label: "Disk read", icon: "disk", unit: "MB/s", series: "disk_read_mb", tone: "info"},
 ];
 $("metrics").innerHTML = METRICS.map((m) => `
-  <div class="st-card metric-card${m.key === "model" ? " model-card" : ""}"><div class="st-metric">
+  <div class="st-card metric-card${m.key === "model" ? " model-card" : ""}"${m.key === "cpu-temp" ? " hidden" : ""}><div class="st-metric">
     <span class="st-metric__label" id="ml-${m.key}"${m.hint ? ` title="${esc(m.hint)}"` : ""}>${icon(m.icon, "st-icon st-icon--sm")}${esc(m.label)}</span>
     ${m.key === "speed" ? `<div class="speed-values">
       <div><span class="st-metric__value" id="mv-speed">-</span><span class="st-metric__sub" id="ms-speed">Decode</span><span class="st-metric__sub speed-range" id="sr-speed"></span></div>
@@ -205,6 +207,7 @@ function setMetric(key, value, unit, sub, why) {
 }
 
 let lastMetrics = null, metricsFailures = 0, keyWarned = false, mcpTick = 0;
+let temperatureMetricsOffline = false;
 let metricsEpoch = 0;
 // After Load or Unload returns, a poll that started earlier can still say the opposite. Hold the POST's state until a later
 // poll agrees, or until the first poll that started after the POST arrives. (PR #3550 by sakuumomo)
@@ -220,8 +223,10 @@ const keyFrom = () => tr("toast.keyFrom", "That is the key the server was starte
 async function poll() {
   const epoch = ++metricsEpoch;
   try {
-    const r = await fetch(reqShowAll ? "metrics?requests=all" : "metrics", {headers: headers()});
+    const r = await fetch(reqShowAll ? "metrics?requests=all" : "metrics", {headers: headers(), cache: "no-store"});
     if (r.status === 401) {
+      temperatureMetricsOffline = true;
+      if (tab === "monitor") renderTemperatures(lastMetrics, true);
       setPill("error", tr("pill.keyNeeded", "API key needed"));
       if (!keyWarned) { keyWarned = true; toast("warn", tr("pill.keyNeeded", "API key needed"), tr("toast.keyAbout", "This server needs a key: add it under About > Settings.") + " " + keyFrom(), 12000); }
     } else if (r.ok) {
@@ -233,11 +238,15 @@ async function poll() {
       if (metricsHold && (metricsAgree(m.live, metricsHold.state) || epoch > metricsHold.after)) metricsHold = null;
       lastMetrics = m;
       metricsFailures = 0;
+      temperatureMetricsOffline = false;
+      recordCpuTemperature(m);
       render(lastMetrics);
     } else {
       throw new Error(`HTTP ${r.status}`);
     }
   } catch (e) {
+    temperatureMetricsOffline = true;
+    if (tab === "monitor") renderTemperatures(lastMetrics, true);
     if (++metricsFailures === 3) setPill("error", tr("pill.unreachable", "Server not reachable"));
   }
   if (tab === "monitor" && ++mcpTick % 10 === 0) loadMcp();       // server states change rarely: every 10 s
@@ -405,6 +414,7 @@ function render(m) {
   }
   modelButton(live);
   if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
+  if (tab === "monitor") renderTemperatures(m, temperatureMetricsOffline);
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
@@ -587,6 +597,96 @@ function renderContext(live, eng, last, on) {
   }
   $("ctx-note").hidden = !c.queued;
 }
+const LOCAL_CPU_MAX_AGE_S = 20;  // the sampler can wait 10 s between idle readings
+function cpuTemperatureReading(metrics) {
+  const configured = metrics?.cpu_thermal_gate, hw = metrics?.hardware;
+  const gate = configured?.source ? configured : null;
+  const ageText = (age) => Number.isFinite(age) && age >= 0 ? `${fmt(Math.floor(age))} s old` : "";
+  const source = gate?.source === "prometheus" ? "Prometheus" : gate?.source === "graphite" ? "Graphite" : "";
+  if (gate && gate.state !== "unavailable" && Number.isFinite(gate.package_c)) {
+    return {temp: gate.package_c, stamp: gate.sample_time, key: "remote", maxAge: gate.max_age_s,
+            sub: ["Remote CPU", source, ageText(gate.age_s)].filter(Boolean).join(" · ")};
+  }
+  const age = hw?.cpu_sample_age_s;
+  if (Number.isFinite(hw?.cpu_temp) && Number.isFinite(age) && age >= 0 && age <= LOCAL_CPU_MAX_AGE_S) {
+    return {temp: hw.cpu_temp, stamp: metrics.time - age, key: `local:${hw.cpu_temp_sensor || ""}`, maxAge: LOCAL_CPU_MAX_AGE_S,
+            sub: ["Local CPU", hw.cpu_temp_sensor, ageText(age)].filter(Boolean).join(" · ")};
+  }
+  return {temp: null, sub: gate?.state === "unavailable" && Number.isFinite(gate.package_c)
+    ? ["Remote CPU · stale", source, ageText(gate.age_s)].filter(Boolean).join(" · ") : "No CPU temperature reading"};
+}
+let cpuTemperatures = [], cpuTemperatureRun, cpuTemperatureSource;
+function recordCpuTemperature(metrics) {
+  const {temp, stamp, key, maxAge} = cpuTemperatureReading(metrics), run = metrics.totals?.since;
+  if (run !== cpuTemperatureRun || key !== cpuTemperatureSource) cpuTemperatures = [];
+  cpuTemperatureRun = run;
+  cpuTemperatureSource = key;
+  if (!Number.isFinite(stamp)) return;
+  const last = cpuTemperatures.at(-1);
+  // The local sample's timestamp is estimated from its rounded age; don't chart repeated polls.
+  const tolerance = key === "remote" ? 0 : 0.25;
+  if (last && stamp - last.stamp <= tolerance) {
+    if (Math.abs(stamp - last.stamp) <= tolerance) last.temp = temp;
+    return;
+  }
+  if (last && stamp - last.stamp > maxAge) cpuTemperatures = [];
+  cpuTemperatures.push({stamp, temp});
+  if (cpuTemperatures.length > 60) cpuTemperatures.shift();
+}
+function renderTemperatureMeter(key, temp) {
+  const text = $(`${key}-text`), bar = $(`${key}-bar`);
+  if (!text || !bar) return;    // HTML from before the compact meter was installed
+  text.textContent = temp == null ? "–" : `${fmt(temp)} °C`;
+  bar.style.width = temp == null ? "0%" : `${Math.max(0, Math.min(100, temp))}%`;
+}
+function renderCpuTemperature(metrics, offline) {
+  const {temp, sub} = offline ? {temp: null, sub: "Metrics unavailable"} : cpuTemperatureReading(metrics);
+  const show = Boolean(metrics?.cpu_thermal_gate);
+  $("ml-cpu-temp").closest(".metric-card").hidden = !show;
+  $("cpu-temperature-meter").hidden = !show;
+  if (!show) return;
+  setMetric("cpu-temp", temp == null ? null : fmt(temp), "°C", sub);
+  spark("sp-cpu-temp", temp == null ? [] : cpuTemperatures.map((p) => p.temp), 90);
+  renderTemperatureMeter("cpu-temp", temp);
+}
+function renderTemperatures(metrics, offline) {
+  renderCpuTemperature(metrics, offline);
+  renderGpuTemperature(metrics, offline);
+  renderThermalStatus("cpu", metrics?.cpu_thermal_gate, offline);
+  renderThermalStatus("gpu", metrics?.gpu_thermal_gate, offline);
+}
+function renderGpuTemperature(metrics, offline) {
+  const hw = metrics?.hardware, gate = metrics?.gpu_thermal_gate;
+  const measured = gate ? (gate.state === "unavailable" ? null : gate.temp_c) : hw?.gpu_temp;
+  const temp = !offline && Number.isFinite(measured) ? measured : null;
+  const age = gate && Number.isFinite(gate.age_s) ? `${fmt(Math.floor(gate.age_s))} s old` : "";
+  const cards = (hw?.gpus?.length > 1 ? hw.gpus : []).map((g) => `GPU ${g.index} ${Number.isFinite(g.temp) ? `${fmt(g.temp)}°` : "–"}`);
+  const sub = offline ? "Metrics unavailable" : temp == null ? (gate ? "No GPU temperature reading" : metrics?.hardware_static?.gpu_note ? "not available" : "")
+    : [cards.join(" · "), age].filter(Boolean).join(" · ");
+  setMetric("temp", temp == null ? null : fmt(temp), "°C", sub,
+            temp == null && !offline ? metrics?.hardware_static?.gpu_note : "");
+  spark("sp-temp", temp == null ? [] : metrics?.history?.gpu_temp, 90);
+  renderTemperatureMeter("temp", temp);
+}
+function renderThermalStatus(device, gate, offline) {
+  const details = $(`${device}-gate-panel`);
+  if (!details) return;
+  details.hidden = !gate;
+  if (!gate) return;
+  const status = $(`${device}-gate-state`);
+  const label = offline ? "Metrics unavailable" : gate.state === "hot" ? "New requests paused · hot"
+    : gate.state === "cooling" ? "New requests paused · cooling"
+    : gate.state === "open" ? "Ready" : "New requests paused · sensor unavailable";
+  if (status.textContent !== label) status.textContent = label;
+  const policy = [];
+  if (Number.isFinite(gate.close_c)) policy.push(`Pauses at ≥${fmt(gate.close_c)} °C`);
+  if (Number.isFinite(gate.reopen_c) && Number.isFinite(gate.cooldown_s)) {
+    policy.push(`Resumes after ${fmt(gate.cooldown_s)} s at ≤${fmt(gate.reopen_c)} °C`);
+  }
+  if (Number.isFinite(gate.max_age_s)) policy.push(`Stale after ${fmt(gate.max_age_s)} s`);
+  if (Number.isFinite(gate.retry_after_s)) policy.push(`HTTP 429 · retry after ${fmt(gate.retry_after_s)} s`);
+  $(`${device}-gate-policy`).textContent = policy.join(" · ");
+}
 function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   const lastDecode = last && last.output_tokens > 1 && Number.isFinite(last.decode_tok_s) ? last.decode_tok_s : null;
   // model state
@@ -638,7 +738,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   $("state-detail").textContent = detail;
   $("state-bar").style.width = `${pct}%`;
 
-  // the eight cards
+  // inference and resource cards
   // Idle: not the last request's speed (one request is noisy) but the run's average from the server's totals
   // (token-weighted, the same figure the engine's DONE lines and Prometheus report). Live stays live.
   // #8545: a request's first token comes with the prefill, the decode rate is about the tokens after it: when every request gave one token (output_tokens == requests) the decode time is a few
@@ -672,10 +772,6 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   // #5457: a card the server cannot read (a Mac has no temperature or power without root and no PCIe link; a Windows AMD card)
   // says so, with the server's own reason, whether or not the GPU has a name
   const unread = (v) => v == null && !multi && !!st.gpu_note;
-  setMetric("temp", hw.gpu_temp == null ? null : fmt(hw.gpu_temp), "°C",
-            multi ? per((g) => (g.temp == null ? "–" : `${fmt(g.temp)}°`)) : unread(hw.gpu_temp) ? "not available" : "",
-            unread(hw.gpu_temp) ? st.gpu_note : "");
-  spark("sp-temp", h.gpu_temp, 90);
   setMetric("power", hw.gpu_power == null ? null : fmt(hw.gpu_power), "W",
             multi ? per((g) => (g.power == null ? "–" : `${fmt(g.power)} W` +
                                              (g.power_limit ? ` of ${fmt(g.power_limit)} W limit` : "")))
@@ -753,8 +849,6 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   const ramPct = hw.ram_total ? (100 * hw.ram_used) / hw.ram_total : 0;
   $("ram-bar").style.width = `${ramPct}%`;
   if (ramPct > 92) $("ram-progress").dataset.tone = "danger"; else delete $("ram-progress").dataset.tone;
-  $("temp-text").textContent = hw.gpu_temp == null ? "–" : `${fmt(hw.gpu_temp)} °C`;
-  $("temp-bar").style.width = hw.gpu_temp == null ? "0%" : `${Math.min(100, hw.gpu_temp)}%`;
 
   // recent requests
   const body = $("req-body");
