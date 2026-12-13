@@ -819,3 +819,7 @@ On top of `GEN` / `GENI`:
 
 `terminal/tools/batch_test.py` drives the engine directly: the same prompts alone, then together, compared token by token,
 and the aggregate rate.
+
+## Experimental adaptive suffix windows (fork)
+
+On one CUDA `q4_lite` device, `STRATA_BATCH_SUFFIX_ADAPTIVE=1` enables the adaptive suffix policy for DFlash2 batch serving with `--suffix-draft` enabled. `STRATA_BATCH_SUFFIX_ROWS` sets the row ceiling, capped by the build's `STRATA_WINDOW_MAX_T`. A 128-row build allows an anchor plus 127 suffix drafts; widths above 31 require one active slot, no prompt read in progress and a sufficiently long match. The DFlash2 proposal limit stays separate. `STRATA_BATCH_SUFFIX_TRACE=1` logs offered and committed suffix tokens. Keep this opt-in: the original RTX 3060 copy trial at 128 rows was slower than the 32-row control.
