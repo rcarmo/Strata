@@ -36,11 +36,14 @@ inline constexpr int kVerifyLongT = kVerifyMaxT > kVerifyNarrowT ? kVerifyMaxT :
 void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin = 0, bool commit = false);
 
+// Group descriptors are passed by value to CUDA; the 128-row copy window has one group.
+inline constexpr int kVerifyMaxGroups = kVerifyMaxT < 64 ? kVerifyMaxT : 64;
+
 /// Independent slot histories and their contiguous rows in one convolution launch.
 struct GdnConvGroups {
-    float* conv[kVerifyMaxT] = {};
-    int first[kVerifyMaxT] = {};
-    int ntok[kVerifyMaxT] = {};
+    float* conv[kVerifyMaxGroups] = {};
+    int first[kVerifyMaxGroups] = {};
+    int ntok[kVerifyMaxGroups] = {};
     int n = 0;
 };
 static_assert(sizeof(GdnConvGroups) <= 2048, "sm_86 4KB kernel param limit");
@@ -62,10 +65,10 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 /// Batch windows: up to kVerifyMaxT slot groups in one launch - group i is rows [first[i], first[i] + ntok[i]) of the
 /// window's buffers, recurring over its own slot's state[i] (and committing keep[i] tokens when keep is given).
 struct GdnGroups {
-    float* state[kVerifyMaxT] = {};
-    const int32_t* keep[kVerifyMaxT] = {};
-    int first[kVerifyMaxT] = {};
-    int ntok[kVerifyMaxT] = {};
+    float* state[kVerifyMaxGroups] = {};
+    const int32_t* keep[kVerifyMaxGroups] = {};
+    int first[kVerifyMaxGroups] = {};
+    int ntok[kVerifyMaxGroups] = {};
     int n = 0;
 };
 static_assert(sizeof(GdnGroups) <= 2048, "sm_86 4KB kernel param limit");
@@ -90,10 +93,10 @@ struct GdnDeferredHead {
     float delta[kGdnDeferredR][kGdnDeferredS];
 };
 struct GdnDeferredGroups {
-    float* state[kVerifyMaxT] = {};
-    GdnDeferredHead* deferred[kVerifyMaxT] = {};
-    int first[kVerifyMaxT] = {};
-    int ntok[kVerifyMaxT] = {};
+    float* state[kVerifyMaxGroups] = {};
+    GdnDeferredHead* deferred[kVerifyMaxGroups] = {};
+    int first[kVerifyMaxGroups] = {};
+    int ntok[kVerifyMaxGroups] = {};
     int n = 0;
 };
 static_assert(sizeof(GdnDeferredGroups) < 3800, "CUDA kernel argument limit");

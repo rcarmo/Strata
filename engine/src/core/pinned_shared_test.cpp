@@ -4,12 +4,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <filesystem>
 #include <vector>
 
 #include <unistd.h>
 
 int main() {
-    char path[] = "/tmp/strata-shared-arena-XXXXXX";
+    const auto pattern = (std::filesystem::temp_directory_path() / "strata-shared-arena-XXXXXX").string();
+    std::vector<char> owned_path(pattern.begin(), pattern.end());
+    owned_path.push_back('\0');
+    char* path = owned_path.data();
     const int fd = mkstemp(path);
     if (fd < 0) {
         std::perror("mkstemp");

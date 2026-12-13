@@ -1,4 +1,5 @@
 """GPU thermal admission over HTTP, using simulated sampler readings."""
+import ctypes
 import http.client
 import json
 from pathlib import Path
@@ -7,7 +8,7 @@ from unittest import mock
 
 from serve.thermal_admission import SampledThermalGate, thermal_settings
 from serve.server import ByteTokenizer, ChatTemplate, MockEngine, Service, serve
-from serve.telemetry import Telemetry
+from serve.telemetry import Telemetry, _Nvml
 
 
 class ThermalSettings(unittest.TestCase):
@@ -28,6 +29,61 @@ class ThermalSettings(unittest.TestCase):
         for cards, expected in (([], None), ([{'temp': 40}], None), ([{'temp': 40}, {'temp': None}], None),
                                 ([{'temp': 40}, {'temp': 78}], 78)):
             self.assertEqual(tel._gpu_admission_temperature({'gpu_temp': 40, 'gpus': cards}), expected)
+
+
+class NvmlAdmission(unittest.TestCase):
+    def test_device_loss_with_a_cached_cool_reading(self):
+        nvml = _Nvml.__new__(_Nvml)
+        nvml.index = 0
+        nvml.dev = ctypes.c_void_p(1)
+        nvml.lib = mock.Mock()
+        stale = {"temp": 64, "util": 100, "mem_total": None}
+        nvml.read = mock.Mock(return_value=stale)
+
+        def find(_, handle):
+            handle._obj.value = 2
+            return 0
+
+        lookup = nvml.lib.nvmlDeviceGetHandleByIndex_v2
+        lookup.side_effect = find
+        tel = Telemetry.__new__(Telemetry)
+        tel.gpu = nvml
+        tel.gpus = [(0, nvml)]
+        tel.gpu_expected = 1
+        tel.gpu_thermal_gate = SampledThermalGate(cool_s=1)
+        tel.ps = tel.extra = None
+        tel.fallback = mock.Mock(cpu=lambda: None, ram=lambda: (None, None))
+        tel.cpu_temperature = mock.Mock(read=lambda: (None, None))
+        gate = tel.gpu_thermal_gate
+
+        with mock.patch('serve.thermal_admission.time') as clock:
+            clock.monotonic.return_value = 10
+            nvml.read.return_value = {"temp": 64, "mem_total": 12 << 30}
+            gate.observe(tel._gpu_admission_temperature(tel.sample()))
+            clock.monotonic.return_value = 11
+            gate.observe(tel._gpu_admission_temperature(tel.sample()))
+            self.assertEqual(gate.snapshot()["state"], "open")
+            self.assertEqual(nvml.dev.value, 2)
+
+            lookup.side_effect = None
+            lookup.return_value = 15  # NVML_ERROR_GPU_IS_LOST
+            nvml.read.reset_mock(return_value=True)
+            nvml.read.return_value = stale
+            gate.observe(tel._gpu_admission_temperature(tel.sample()))
+            self.assertEqual(gate.snapshot()["state"], "unavailable")
+            nvml.read.assert_not_called()
+
+            lookup.side_effect = find
+            gate.observe(tel._gpu_admission_temperature(tel.sample()))
+            self.assertEqual(gate.snapshot()["state"], "unavailable")
+            nvml.read.assert_called_once()
+
+            nvml.read.return_value = {"temp": 64, "mem_total": 12 << 30}
+            gate.observe(tel._gpu_admission_temperature(tel.sample()))
+            self.assertEqual(gate.snapshot()["state"], "cooling")
+            clock.monotonic.return_value = 12
+            gate.observe(tel._gpu_admission_temperature(tel.sample()))
+            self.assertEqual(gate.snapshot()["state"], "open")
 
 
 class GpuAdmission(unittest.TestCase):

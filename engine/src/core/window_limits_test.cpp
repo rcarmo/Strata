@@ -1,5 +1,6 @@
 // The window limits (include/strata/kernels/window_limits.hpp) and the pipelined-window probe
 // (include/strata/program/pipe_probe.hpp): CPU only, header-only.
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -23,14 +24,14 @@ void check(bool ok, const char* label) {
 int main() {
     using namespace strata::kernels;
     check(kVerifyNarrowT == 8, "the narrow window is the 0.2.7 one: 8 rows");
-    check(kWindowMaxT == 8 || kWindowMaxT == 12 || kWindowMaxT == 16 || kWindowMaxT == 32 || kWindowMaxT == 64, "a window holds 8, 12, 16, 32 or 64 rows");
+    check(kWindowMaxT == 8 || kWindowMaxT == 12 || kWindowMaxT == 16 || kWindowMaxT == 32 || kWindowMaxT == 64 || kWindowMaxT == 128, "a window holds 8, 12, 16, 32, 64 or 128 rows");
     check(kVerifyMaxT == kWindowMaxT, "kVerifyMaxT is the window limit");
     check(kVerifyMaxT >= kVerifyNarrowT, "the wide window is not narrower than the narrow one");
     check(cpu::MAXT == 8, "the CPU kernels' tokens per job stay 8 (a wider window is split into jobs)");
     check(kFusedGrMaxT == 8, "the hyper-connection kernels are built for 8 tokens (a wider window is read in slices)");
     check(kFusedGrWideT == kWindowMaxT, "the caller's token arrays follow the window");
     const int plan_block_cap = kWindowMaxT <= 8 ? 128 : (kWindowMaxT <= 16 ? 256 : (kWindowMaxT <= 32 ? 512 : 1024));
-    check(kVerifyMaxT * 10 <= plan_block_cap, "the resident plan's block holds a full window of 10 routed experts a row");
+    check(kVerifyMaxT * strata::core::kCompiledGeometry.n_expert_used <= plan_block_cap, "the resident plan holds all routed experts in a window");
 
     // the probe: off without the environment (no clock read), and a full cycle of events does not fail when it is on
     unsetenv("STRATA_P4_TIMING");

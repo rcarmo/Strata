@@ -1720,7 +1720,7 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
 
 void gdn_conv_l2_groups(const GdnConvGroups& groups, const float* qkv, const float* conv_w, float* h,
                         int channels, int qk_heads, float eps, bool commit, void* stream) {
-    if (groups.n < 1 || groups.n > kVerifyMaxT || !qkv || !conv_w || !h || channels <= 0 || channels % S != 0) {
+    if (groups.n < 1 || groups.n > kVerifyMaxGroups || !qkv || !conv_w || !h || channels <= 0 || channels % S != 0) {
         std::fprintf(stderr, "gdn_conv_l2_groups: invalid arguments\n");
         std::exit(1);
     }
@@ -1850,7 +1850,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 #if !defined(__HIPCC__)
 void gdn_step_norm_groups_deferred(const GdnDeferredGroups& groups, const float* h, int C, const float* gate,
         const float* beta, const float* z, const float* gamma, float eps, float* y, int hk, int hv, void* stream) {
-    if (groups.n < 1 || groups.n > kVerifyMaxT || !h || !gate || !beta || !z || !gamma || !y || hk <= 0 || hv <= 0 || hv % hk || C < S * (2 * hk + hv)) {
+    if (groups.n < 1 || groups.n > kVerifyMaxGroups || !h || !gate || !beta || !z || !gamma || !y || hk <= 0 || hv <= 0 || hv % hk || C < S * (2 * hk + hv)) {
         std::fprintf(stderr, "gdn_step_norm_groups_deferred: invalid arguments\n"); std::abort();
     }
     for (int i = 0; i < groups.n; ++i) {
@@ -1873,7 +1873,7 @@ void gdn_deferred_flush(float* state, GdnDeferredHead* deferred, int hv, void* s
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
                           void* stream, bool state_only) {
-    if (groups.n < 1 || groups.n > kVerifyMaxT || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
+    if (groups.n < 1 || groups.n > kVerifyMaxGroups || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
         std::fprintf(stderr, "gdn_step_norm_groups: invalid arguments\n");
         std::exit(1);
     }
@@ -1901,7 +1901,7 @@ void gdn_step_norm_groups_q8(const GdnGroups& groups, const float* h, int conv_c
         gdn_step_norm_groups(groups, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, commit, stream, state_only);
         return;
     }
-    if (groups.n < 1 || groups.n > kVerifyMaxT || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
+    if (groups.n < 1 || groups.n > kVerifyMaxGroups || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
         std::fprintf(stderr, "gdn_step_norm_groups_q8: invalid arguments\n");
         std::exit(1);
     }

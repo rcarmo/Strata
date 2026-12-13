@@ -41,6 +41,7 @@ class _Nvml:
 
     def __init__(self, index=0):
         self.lib = self.dev = None
+        self.index = index
         names = ["nvml.dll", os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
                                           "NVIDIA Corporation", "NVSMI", "nvml.dll")] if os.name == "nt" \
             else ["libnvidia-ml.so.1", "libnvidia-ml.so"]
@@ -57,14 +58,32 @@ class _Nvml:
             if init() != 0:
                 self.lib = None
                 return
-            h = ctypes.c_void_p()
-            get = getattr(self.lib, "nvmlDeviceGetHandleByIndex_v2", None) or self.lib.nvmlDeviceGetHandleByIndex
-            if get(ctypes.c_uint(index), ctypes.byref(h)) != 0:
+            self.dev = self._device_handle()
+            if self.dev is None:
                 self.lib = None
-                return
-            self.dev = h
         except (AttributeError, OSError):
             self.lib = None
+
+    def _device_handle(self):
+        h = ctypes.c_void_p()
+        get = getattr(self.lib, "nvmlDeviceGetHandleByIndex_v2", None) or self.lib.nvmlDeviceGetHandleByIndex
+        return h if get(ctypes.c_uint(self.index), ctypes.byref(h)) == 0 and h.value else None
+
+    def read_for_admission(self):
+        # After PCIe bus loss NVML can keep returning an old temperature on a cached handle.
+        try:
+            h = self._device_handle()
+        except (AttributeError, OSError):
+            return {}
+        if h is None:
+            return {}
+        self.dev = h
+        reading = self.read()
+        # Also catch loss between the handle lookup and the sensor read. In the observed
+        # failure NVML still gave a temperature and utilisation but could not read VRAM.
+        if not reading.get("mem_total"):
+            return {}
+        return reading
 
     def ok(self):
         return self.lib is not None and self.dev is not None
@@ -2015,7 +2034,9 @@ class Telemetry:
     def sample(self):
         s = {}
         if self.gpu.ok():
-            reads = [(i, g.read()) for i, g in self.gpus]
+            gate_enabled = getattr(self, "gpu_thermal_gate", None) is not None
+            reads = [(i, g.read_for_admission() if gate_enabled and isinstance(g, _Nvml) else g.read())
+                     for i, g in self.gpus]
             g = dict(reads[0][1])
             if len(reads) > 1:
                 def vals(k):
@@ -2090,6 +2111,8 @@ class Telemetry:
                     s["cpu_temp"], s["cpu_temp_sensor"] = self.cpu_temperature.read()
                     cpu_sampled_at = time.monotonic()
             except Exception as e:                    # noqa: BLE001 - a monitor must outlive its source
+                if self.gpu_thermal_gate is not None:
+                    self.gpu_thermal_gate.observe(None)
                 if not complained:                    # once, not once a second
                     print(f"[strata] metrics: a sample failed ({e}); the sampler keeps trying", flush=True)
                     complained = True
