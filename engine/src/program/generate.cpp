@@ -1,5 +1,6 @@
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
+#include "strata/platform/passive_wait.hpp"
 #include "../comm/split_dflash2.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
@@ -2569,7 +2570,12 @@ public:
         cv_.notify_one();
     }
     bool idle() const { return done_.load(std::memory_order_acquire); }
-    void wait() const { while (!idle()) std::this_thread::yield(); }
+    void wait() const {
+        if (strata::platform::passive_waits()) {
+            std::unique_lock<std::mutex> lk(mu_);
+            completed_.wait(lk, [&] { return idle(); });
+        } else while (!idle()) std::this_thread::yield();
+    }
 private:
     // The second logical processor of the last physical core that has two: an SMT sibling no pool worker or host loop
     // is pinned to (the pool takes the first of every core but the first, the host the first core), or -1.
@@ -2616,10 +2622,15 @@ private:
                 has_ = false;
             }
             f();
-            done_.store(true, std::memory_order_release);
+            if (strata::platform::passive_waits()) {
+                std::lock_guard<std::mutex> lk(mu_);
+                done_.store(true, std::memory_order_release);
+                completed_.notify_all();
+            } else done_.store(true, std::memory_order_release);
         }
     }
-    std::mutex mu_;
+    mutable std::mutex mu_;
+    mutable std::condition_variable completed_;
     std::condition_variable cv_;
     std::function<void()> job_;
     bool has_ = false, quit_ = false;
@@ -5088,6 +5099,16 @@ int main(int argc, char** argv) {
         const int n = v != nullptr ? std::atoi(v) : 0;
         return n > 0 ? n : 0;
     }();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    if (strata::platform::passive_waits() && o.serve) {
+        const cudaError_t e = cudaInitDevice(primary_device, cudaDeviceScheduleBlockingSync | cudaDeviceMapHost, 0);
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "strata: passive CUDA wait configuration failed: %s\n", cudaGetErrorString(e));
+            return 1;
+        }
+        std::fprintf(stderr, "strata: passive host waits requested (blocking CUDA primary device)\n");
+    }
+#endif
     strata::core::set_primary_device(primary_device);
     if (strata::core::rdna23_enabled()) {
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -20240,8 +20261,10 @@ int main(int argc, char** argv) {
             return true;
         };
         auto pipe_drain = [&]() -> bool {
-            while (pipe_inflight())
+            while (pipe_inflight()) {
                 if (!pump(false)) return false;
+                if (strata::platform::passive_waits() && pipe_inflight()) strata::platform::sleep_for_doorbell();
+            }
             return pmtp_settle();
         };
         for (;;) {
@@ -20255,6 +20278,7 @@ int main(int argc, char** argv) {
             if (batch_on() || (piped && pipe_inflight())) {
                 if (!try_next_line(line)) {
                     if (!(piped ? pump(true) : batch_step())) return 1;
+                    if (piped && strata::platform::passive_waits()) strata::platform::sleep_for_doorbell();
                     continue;
                 }
                 // a request reads its prompt through every stage: the groups in flight finish first
@@ -23189,7 +23213,10 @@ int main(int argc, char** argv) {
                                     vk.batch_serve(win_pool_fn, win_pool_user);
                                 }
                             }
-                            if (busy) continue;
+                            if (busy) {
+                                if (strata::platform::passive_waits()) strata::platform::sleep_for_doorbell();
+                                continue;
+                            }
                             // STRATA_TEST_BELL_SLEEP_US=N (a test, an A/B of the wait below): sleep N us instead, as
                             // the first form of this thread did (a whole timer tick on Windows)
                             static const int test_sleep_us = [] {

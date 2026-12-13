@@ -50373,6 +50373,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PASSIVE_WAITS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/platform/passive_wait.hpp",
+     "line": 11,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1236"
+   ],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Experimental passive host waits for CPU expert work and CUDA serving; leave unset for the original wait policy.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PATTN_SM60",
    "backends": [
     "cuda-hip"

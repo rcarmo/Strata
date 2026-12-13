@@ -27,6 +27,7 @@
 
 // The doorbell spin.  x86 pauses, aarch64 yields (include/strata/platform/cpu_relax.hpp).
 #include "strata/platform/cpu_relax.hpp"
+#include "strata/platform/passive_wait.hpp"
 #define STRATA_SPIN_PAUSE() strata_cpu_pause()
 
 namespace strata::core {
@@ -822,7 +823,8 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
                 return false;
             }
             if (rang) break;                             // rung, and the graph is still running: the overlap
-            STRATA_SPIN_PAUSE();
+            if (strata::platform::passive_waits()) strata::platform::sleep_for_doorbell();
+            else STRATA_SPIN_PAUSE();
         }
         strata_load_fence();   // the ring was seen: the GPU's x_f / ids / weights are read after it (a no-op on x86)
         if (mid_graph) ++gr.rings_mid_graph;
@@ -1060,8 +1062,12 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
         uint32_t spins = 0;
         progress_at("token: waiting for the GPU to reach layer", l);
         while (*seq < want) {
-            STRATA_SPIN_PAUSE();
-            if ((++spins & 1023u) != 0) continue;
+            if (strata::platform::passive_waits()) {
+                strata::platform::sleep_for_doorbell();
+            } else {
+                STRATA_SPIN_PAUSE();
+                if ((++spins & 1023u) != 0) continue;
+            }
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(flush_us)) {
                 // A slow ring: flush the submission queue once more, and notice a fault or a finished graph.
