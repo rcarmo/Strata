@@ -8627,11 +8627,11 @@ int main(int argc, char** argv) {
         return batch_mtp && !piped_mtp && stages.empty() && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
                v != nullptr && v[0] != '\0' && v[0] != '0';
     };
-    const auto suffix_switch = [](const char* name) { const char* v = std::getenv(name); return v && v[0] && v[0] != '0'; };
+    const auto suffix_env_on = [](const char* v) { return v && v[0] && v[0] != '0'; };
     const bool adaptive_batch_suffix = batch_df2_wanted && o.suffix_draft > 0 && stages.empty() &&
-        suffix_switch("STRATA_BATCH_SUFFIX_ADAPTIVE") &&
+        suffix_env_on(std::getenv("STRATA_BATCH_SUFFIX_ADAPTIVE")) &&
         !(std::getenv("STRATA_BATCH_SUFFIX") && std::getenv("STRATA_BATCH_SUFFIX")[0] == '0');
-    const bool trace_batch_suffix = adaptive_batch_suffix && suffix_switch("STRATA_BATCH_SUFFIX_TRACE");
+    const bool trace_batch_suffix = adaptive_batch_suffix && suffix_env_on(std::getenv("STRATA_BATCH_SUFFIX_TRACE"));
     const int adaptive_batch_rows = std::clamp([] {
         const char* e = std::getenv("STRATA_BATCH_SUFFIX_ROWS");
         return e && e[0] ? std::atoi(e) : (int) strata::kernels::kVerifyMaxT;
