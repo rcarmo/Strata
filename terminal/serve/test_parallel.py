@@ -1303,14 +1303,14 @@ class Q4TextBatch(FakeEngineCase):
 
     def test_opt_out_keeps_the_solo_path(self):
         self.start(2)
-        self.engine.q4s_engine = True
+        self.engine.q4_text_engine = True
         with mock.patch.dict(os.environ, {"STRATA_Q4_TEXT_BATCH": "0"}):
             self.tokens(b"first chat")
         self.assertEqual(self.log.read_text().split()[0], "GEN")
 
     def test_serial_alternation_keeps_two_slots_without_slot_read(self):
         self.start(2)
-        self.engine.q4s_engine = True
+        self.engine.q4_text_engine = True
         a, b = list(b"a" * 600), list(b"b" * 600)
         with mock.patch.dict(os.environ, {"STRATA_Q4_TEXT_BATCH": "1"}):
             ra, rb = self.tokens(a), self.tokens(b)
