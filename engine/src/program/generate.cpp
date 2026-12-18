@@ -22220,9 +22220,11 @@ int main(int argc, char** argv) {
                 }
                 bt_commit += msd(w3, Clock::now());
             }
+            const auto suffix_commit_end = adaptive_batch_suffix && batch_df2 ? Clock::now() : w3;
+            for (const int b_rel : shared_kv_pending_release) release_slot_shared_kv(b_rel);
             if (adaptive_batch_suffix && batch_df2) {
                 const bool capture = strata::core::Verifier::graphs_made() != graphs_before;
-                const double ms = capture || in_prompt_read ? 0 : msd(w0, w2) + msd(w3, Clock::now());
+                const double ms = capture || in_prompt_read ? 0 : msd(w0, w2) + msd(w3, suffix_commit_end);
                 for (int a = 0; a < A; ++a) {
                     const int b = active[a];
                     if (b >= 64 || !suffix_observe[b]) continue;
@@ -22233,7 +22235,6 @@ int main(int argc, char** argv) {
                         b, A, S, sfx_match_used[b], offered, keep[b] - 1, ms, (int) capture);
                 }
             }
-            for (const int b_rel : shared_kv_pending_release) release_slot_shared_kv(b_rel);
             if (bucket_graph && !in_prompt_read && !batch_on()) {
                 for (size_t bi = 0; bi < bs.size(); ++bi) {
                     if (bs[bi].active || bs[bi].cached || bs[bi].partial || co_held((int) bi)) continue;
