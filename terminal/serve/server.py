@@ -5733,9 +5733,10 @@ class Service:
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip",
-                                       gpu_thermal_gate=self.gpu_thermal_gate,
-                                       cpu_thermal_gate=None if self.cpu_thermal_remote else self.cpu_thermal_gate,
-                                       read_cpu_temperature=self.cpu_thermal_gate is not None)
+                                       gpu_thermal_gate=getattr(self, "gpu_thermal_gate", None),
+                                       cpu_thermal_gate=None if getattr(self, "cpu_thermal_remote", False)
+                                                        else getattr(self, "cpu_thermal_gate", None),
+                                       read_cpu_temperature=getattr(self, "cpu_thermal_gate", None) is not None)
             if getattr(self, "engine", None) is not None and hasattr(self.engine, "gpu_busy"):
                 # #1317 / #6473: the quick frozen-engine check does not end an engine whose GPU is busy (a long prompt
                 # chunk on a slow card, or one active stage of a multi-GPU split, keeps a GPU at work while the host sleeps)
