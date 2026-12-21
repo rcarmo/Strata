@@ -6,7 +6,8 @@ The project name is `strata`. `make paths` shows its scratch root, resolved by `
 
 Use `scripts/with-qwen4-env.sh` for Qwen4 builds and tests. Set `STRATA_QWEN4_PURPOSE` to an isolated `qwen4-*` name and put generated output under `STRATA_BUILD_ROOT`, test data under `STRATA_TEST_TMPDIR`, and disposable logs under `STRATA_QWEN4_RUN/logs`. The wrapper sets `TMPDIR`, `TMP`, `TEMP` and the CUDA, Python, Bun/npm, Hugging Face, pip, uv and XDG cache paths. Only remove completed output owned by your run. Delete raw profiles after analysis; keep source, assets and live state.
 
-Version 0.2.36, engine 0.1.87. Shipped public model families include
+Version 0.2.37, engine 0.1.89. Shipped public model families include
+
 NemoChonk-Nano-95B-A7B, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Tencent Hy4-Flash,
 Qwen3.6-35B-A3B / Ornith-1.5, Inkling 2 Mini, and Ling-3.2-Air across NVIDIA
 (Pascal through Blackwell + DGX Spark), AMD (RDNA2/3/3.5/4 on Windows and Linux),
@@ -24,7 +25,7 @@ Strata has three parts:
 
 - **The app** (`app/desktop`, the Tauri shell; `app/host`, the Node host and the web UI). It is for people who do
   not want a terminal. One installer per system ([latest release](https://github.com/Niko1221/Strata/releases/latest)):
-  `Strata-0.2.36-windows-x64-setup.exe`, `Strata-0.2.36-linux-x86_64.AppImage`, `Strata-0.2.36-macos-arm64.dmg`.
+  `Strata-0.2.37-windows-x64-setup.exe`, `Strata-0.2.37-linux-x86_64.AppImage`, `Strata-0.2.37-macos-arm64.dmg`.
   The Windows and Linux installers carry no engine: the app downloads the engine for the graphics card on first
   start, or installs a file the user already has. The Mac dmg keeps its small Metal engine inside.
 - **The Terminal** (`strata.py`, `strata_cli/`, `strata_control/`): the `strata` command. It sets up a model, serves
