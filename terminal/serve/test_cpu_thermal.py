@@ -120,7 +120,7 @@ class Admission(unittest.TestCase):
                 r = self.post(route)
                 self.assertEqual(r.status, 429)
                 self.assertEqual(r.getheader('Retry-After'), '30')
-                self.assertEqual(r.getheader('Content-Type'), 'application/json')
+                self.assertEqual(r.getheader('Content-Type'), 'application/json; charset=utf-8')
                 error = json.loads(r.read())['error']
                 self.assertEqual(error['code'], code)
                 self.assertEqual(error['type'], 'rate_limit_error')
