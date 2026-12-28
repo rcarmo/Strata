@@ -128,13 +128,34 @@ class Page(unittest.TestCase):
         self.assertEqual(out["tip"], "Layer 0, expert 2: rank 1 of 4")
         self.assertEqual(out["none_tip"], "", "a pair the file does not rank gets no rank")
 
-    def test_the_tab_shows_only_when_the_model_saves_its_profile(self):
+    def test_monitor_experts_waits_for_model_metadata_and_leaves_with_monitor(self):
         html = (WEB / "index.html").read_text(encoding="utf-8")
-        self.assertRegex(html, r'id="tab-btn-experts"[^>]*data-tab="experts" hidden>')
+        self.assertRegex(html, r'<section[^>]*id="monitor-experts" hidden\b')
         self.assertLess(html.index("web/experts.js"), html.index("web/app.js"))
         app = (WEB / "app.js").read_text(encoding="utf-8")
-        self.assertIn('$("tab-btn-experts").hidden = !on;', app)
-        self.assertIn('if (tab === "experts") StrataExperts.start($("view-experts")); else StrataExperts.stop();', app)
+        start = app.index("function connectExperts()")
+        source = app[start:app.index("\n}\n", start) + 3]
+        script = """
+let tab = 'monitor', expertReady = false, authBlocked = false, requestedView = 'experts';
+const calls = [], $ = id => id;
+const StrataExperts = {start: (...args) => calls.push(args), stop: () => calls.push('stop')};
+""" + source + """
+connectExperts();     // not ready
+expertReady = authBlocked = true;
+connectExperts();     // credentials rejected
+assertNoEarlyCalls();
+function assertNoEarlyCalls() { if (calls.length) throw Error('polled before ready'); }
+authBlocked = false;
+connectExperts();     // preserve an old #experts deep link
+connectExperts();     // on the next visit use the normal compact card
+tab = 'chat';
+connectExperts();
+console.log(JSON.stringify(calls));
+"""
+        done = subprocess.run([NODE, "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=60, check=True)
+        self.assertEqual(json.loads(done.stdout), [["monitor-experts", True], ["monitor-experts", False], "stop"])
+        experts = (WEB / "experts.js").read_text(encoding="utf-8")
+        self.assertIn("view.hidden = !heat?.configured;", experts)
 
 
 if __name__ == "__main__":
